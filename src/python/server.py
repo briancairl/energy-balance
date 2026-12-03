@@ -559,9 +559,9 @@ def push_macrosfirst_targets(mcfg, target_plan=None, tz_offset_min=None):
             return s
         update_store(save_plan)
     else:
-        store = load_store()
-        target_plan = store.get("macrosfirst-target-plan") or {}
-        tz_offset_min = store.get("macrosfirst-target-tz-offset")
+        target_plan = load_store().get("macrosfirst-target-plan") or {}
+    if tz_offset_min is None:
+        tz_offset_min = load_store().get("macrosfirst-target-tz-offset")
 
     today = macrosfirst_local_today(tz_offset_min)
     if not any(macrosfirst_targets.clean_targets(target_plan.get((today + timedelta(days=i)).isoformat()))
@@ -1494,9 +1494,13 @@ class Handler(BaseHTTPRequestHandler):
             target_plan = macrosfirst_targets.clean_target_plan((body or {}).get("targets") if isinstance(body, dict) else None)
             if not target_plan:
                 return self._send_json({"error": "'targets' must map dates to {calories, protein, carbs, fat}"}, 400)
+            # Optional: a page loaded before this field existed (a tab or
+            # installed app left open across an update) doesn't send it.
+            # Missing or bad -> None, and push_macrosfirst_targets falls back
+            # to the last offset a browser sent, then the server clock.
             tz_offset_min = body.get("tzOffsetMin")
             if isinstance(tz_offset_min, bool) or not isinstance(tz_offset_min, (int, float)) or abs(tz_offset_min) > 14 * 60:
-                return self._send_json({"error": "'tzOffsetMin' must be the browser's UTC offset in minutes"}, 400)
+                tz_offset_min = None
             try:
                 summary = push_macrosfirst_targets(mcfg, target_plan, tz_offset_min)
             except ValueError as e:

@@ -153,6 +153,12 @@ src/js/app.js` confirms the compiled output is valid JS.
   documented behaviour), hence opt-in plus a confirm dialog. Accounts without a Nutritional Plan
   (`has_nutritional_plan: false`, still on the deprecated `/v1/goals/`) get an error, not a write.
   Pure logic in `macrosfirst_targets.py` (tests: `test_macrosfirst_targets.py`).
+  **"Today" comes from the browser, not the server clock**: the Docker image has no timezone, so
+  `datetime.now()` is UTC, which is already tomorrow by the afternoon/evening in the Americas, and the
+  window used to skip today entirely. The push request carries `tzOffsetMin`, saved at
+  `macrosfirst-target-tz-offset` for the nightly re-push (`macrosfirst_local_today()`). After writing,
+  the server reads `GET /v1/days/{today}` back and reports `todayCheck`; a mismatch (MacrosFirst
+  keeping an already-started day's target) shows as a push error in Setup and the dashboard Sync bar.
 
 ## UI layout (Setup / Log)
 

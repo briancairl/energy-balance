@@ -530,7 +530,19 @@ def http_post_json(url, token, payload):
         return json.loads(resp.read().decode())
 
 
-def push_macrosfirst_targets(mcfg, target_plan=None):
+def macrosfirst_local_today(tz_offset_min):
+    """The athlete's calendar date. The server can't use its own clock: the
+    Docker image has no timezone configured, so datetime.now() is UTC, which
+    is already "tomorrow" by afternoon/evening in the Americas. That made
+    the push window start a day late and skip today entirely. The browser
+    sends its UTC offset with each push; it's saved so the nightly re-push
+    (no browser involved) uses the same local date."""
+    if isinstance(tz_offset_min, (int, float)) and not isinstance(tz_offset_min, bool) and abs(tz_offset_min) <= 14 * 60:
+        return (datetime.utcnow() + timedelta(minutes=tz_offset_min)).date()
+    return datetime.now().date()
+
+
+def push_macrosfirst_targets(mcfg, target_plan=None, tz_offset_min=None):
     """Writes the app's macro targets for today..today+6 into the user's
     MacrosFirst Nutritional Plan (see macrosfirst_targets for why it's a
     rolling weekday window). `target_plan` ({date: targets}) is what the
@@ -542,12 +554,16 @@ def push_macrosfirst_targets(mcfg, target_plan=None):
     if target_plan is not None:
         def save_plan(s):
             s["macrosfirst-target-plan"] = target_plan
+            if tz_offset_min is not None:
+                s["macrosfirst-target-tz-offset"] = tz_offset_min
             return s
         update_store(save_plan)
     else:
-        target_plan = load_store().get("macrosfirst-target-plan") or {}
+        store = load_store()
+        target_plan = store.get("macrosfirst-target-plan") or {}
+        tz_offset_min = store.get("macrosfirst-target-tz-offset")
 
-    today = datetime.now().date()
+    today = macrosfirst_local_today(tz_offset_min)
     if not any(macrosfirst_targets.clean_targets(target_plan.get((today + timedelta(days=i)).isoformat()))
                for i in range(macrosfirst_targets.PUSH_WINDOW_DAYS)):
         raise ValueError("No targets for the coming week yet — open the dashboard and Sync once.")
@@ -563,10 +579,28 @@ def push_macrosfirst_targets(mcfg, target_plan=None):
     changed = not macrosfirst_targets.schedules_equal(current, schedule) or previous_mode != 2
     if changed:
         http_post_json(f"{MACROSFIRST_API}/v1/nutritional-plan/", mcfg["token"], {"schedule": schedule})
+    # Read today back, so the UI can say so if MacrosFirst keeps an older
+    # target for a day that's already started instead of taking the new one.
+    today_key = today.isoformat()
+    want = schedule[macrosfirst_targets.WEEKDAYS[today.weekday()]]
+    today_goal = None
+    try:
+        today_goal = (http_get_json(f"{MACROSFIRST_API}/v1/days/{today_key}", mcfg["token"]) or {}).get("goal")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        print(f"[macrosfirst-push] couldn't read back {today_key}: {e}")
+    today_check = None
+    if today_goal is not None:
+        got = {f: today_goal.get(f) for f in macrosfirst_targets.FIELDS}
+        today_check = {
+            "date": today_key, "sent": want, "macrosfirst": got,
+            "matches": all(got[f] is not None and abs(float(got[f]) - float(want[f])) <= 1 for f in macrosfirst_targets.FIELDS),
+        }
     summary = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "changed": changed,
         "previousMode": macrosfirst_targets.PLAN_MODES.get(previous_mode, previous_mode),
+        "today": today_key,
+        "todayCheck": today_check,
         "pushed": {d: {"weekday": wd, **schedule[wd]} for d, wd in pushed.items()},
     }
 
@@ -1460,8 +1494,11 @@ class Handler(BaseHTTPRequestHandler):
             target_plan = macrosfirst_targets.clean_target_plan((body or {}).get("targets") if isinstance(body, dict) else None)
             if not target_plan:
                 return self._send_json({"error": "'targets' must map dates to {calories, protein, carbs, fat}"}, 400)
+            tz_offset_min = body.get("tzOffsetMin")
+            if isinstance(tz_offset_min, bool) or not isinstance(tz_offset_min, (int, float)) or abs(tz_offset_min) > 14 * 60:
+                return self._send_json({"error": "'tzOffsetMin' must be the browser's UTC offset in minutes"}, 400)
             try:
-                summary = push_macrosfirst_targets(mcfg, target_plan)
+                summary = push_macrosfirst_targets(mcfg, target_plan, tz_offset_min)
             except ValueError as e:
                 return self._send_json({"error": str(e)}, 409)
             except urllib.error.HTTPError as e:

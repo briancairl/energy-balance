@@ -1589,11 +1589,18 @@
           const res = await fetch("/api/macrosfirst/push-targets", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ targets })
+            // The server's clock may be UTC (Docker), so it takes "today" from ours.
+            body: JSON.stringify({ targets, tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() })
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || `Pushing targets to MacrosFirst failed (${res.status}).`);
-          if (!cancelled) setMacrosfirstStatus((s) => ({ ...s, lastTargetPush: data }));
+          if (cancelled) return;
+          setMacrosfirstStatus((s) => ({ ...s, lastTargetPush: data }));
+          const c = data.todayCheck;
+          if (c && !c.matches) {
+            const line2 = (t) => `${fmt(t.calories)} kcal, P ${fmt(t.protein)} / C ${fmt(t.carbs)} / F ${fmt(t.fat)} g`;
+            setMacrosfirstPushError(`MacrosFirst still shows ${line2(c.macrosfirst)} for today (${c.date}); this app sent ${line2(c.sent)}. MacrosFirst may keep a day's target fixed once the day has started.`);
+          }
         } catch (e) {
           if (!cancelled) setMacrosfirstPushError(e.message || "Couldn't reach the local server to push targets.");
         } finally {

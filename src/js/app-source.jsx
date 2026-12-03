@@ -1190,6 +1190,11 @@ function App() {
   const [macrosfirstLastAutoSync, setMacrosfirstLastAutoSync] = useState(null);
   const [macrosfirstFetching, setMacrosfirstFetching] = useState(false);
   const [macrosfirstError, setMacrosfirstError] = useState(null);
+  // Pushing this app's daily targets into MacrosFirst's Nutritional Plan
+  // (opt-in, config.json macrosfirst_push_targets — see macrosfirst_targets.py).
+  const [macrosfirstPushError, setMacrosfirstPushError] = useState(null);
+  const [macrosfirstPushing, setMacrosfirstPushing] = useState(false);
+  const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
 
   // IronMan mode: fitted calibration (store key `ironman-calibration`) and
   // the athlete's manual per-activity kcal corrections. Only fetched while
@@ -1637,6 +1642,37 @@ function App() {
     setTab("dashboard");
   }
 
+  // Push-on-Sync. A sync changes the data dailyRows is computed from, so the
+  // push can't read dailyRows right here (it's still the pre-sync render's).
+  // Instead it bumps a counter; the effect below runs after the re-render
+  // that includes the synced data, and sends today..today+FORWARD_DAYS.
+  function requestMacrosFirstTargetPush() {
+    if (macrosfirstStatus.connected && macrosfirstStatus.pushTargets) setMacrosfirstPushRequest((n) => n + 1);
+  }
+  async function syncMacrosFirstAndPush() {
+    await syncMacrosFirst();
+    requestMacrosFirstTargetPush();
+  }
+  async function setMacrosfirstPushTargets(enabled) {
+    if (enabled && !confirm(
+      "Write this app's daily calorie and macro targets into MacrosFirst every time you Sync (and on the nightly auto-sync)?\n\n" +
+      "MacrosFirst stores targets per weekday, so each sync rewrites the next 7 days. If your MacrosFirst plan is on " +
+      "Autopilot or Copilot, the first push switches it to Manual and MacrosFirst stops recalculating it weekly.")) return;
+    setMacrosfirstPushError(null);
+    try {
+      const res = await fetch("/api/macrosfirst/settings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pushTargets: enabled }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Couldn't save the setting (${res.status}).`);
+      setMacrosfirstStatus((s) => ({ ...s, pushTargets: data.pushTargets }));
+      if (data.pushTargets) setMacrosfirstPushRequest((n) => n + 1); // push right away
+    } catch (e) {
+      setMacrosfirstPushError(e.message || "Couldn't save the setting.");
+    }
+  }
+
   // Dashboard "Sync now": refreshes the training caches (Strava +
   // intervals.icu, full rangeDays window) and the MacrosFirst nutrition log
   // at the same time. Each source is skipped if it isn't connected, and each
@@ -1647,6 +1683,7 @@ function App() {
     setSyncAllRunning(true);
     try {
       await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
+      requestMacrosFirstTargetPush();
     } finally {
       setSyncAllRunning(false);
       setSyncAllFinishedAt(new Date().toISOString());
@@ -2097,6 +2134,40 @@ function App() {
     return days;
   }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, imCal, kcalOverrides]);
 
+  useEffect(() => {
+    if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
+    const todayKey = toLocalISODate(new Date());
+    const targets = {};
+    for (const r of dailyRows) {
+      if (r.date < todayKey) continue;
+      const t = { calories: r.target, protein: r.proteinTargetG, carbs: r.carbTargetG, fat: r.fatTargetG };
+      if (Object.values(t).every((v) => Number.isFinite(v) && v >= 0)) targets[r.date] = t;
+    }
+    if (!Object.keys(targets).length) {
+      setMacrosfirstPushError("No targets to send to MacrosFirst yet. Finish the athlete profile, then Sync again.");
+      return;
+    }
+    let cancelled = false;
+    setMacrosfirstPushing(true);
+    setMacrosfirstPushError(null);
+    (async () => {
+      try {
+        const res = await fetch("/api/macrosfirst/push-targets", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ targets }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Pushing targets to MacrosFirst failed (${res.status}).`);
+        if (!cancelled) setMacrosfirstStatus((s) => ({ ...s, lastTargetPush: data }));
+      } catch (e) {
+        if (!cancelled) setMacrosfirstPushError(e.message || "Couldn't reach the local server to push targets.");
+      } finally {
+        if (!cancelled) setMacrosfirstPushing(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [macrosfirstPushRequest]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // IronMan mode's under-fueling guard: 7-day rolling intake vs calibrated
   // demand, the Kalman-smoothed weight trend, and what's still to eat today.
   const ironmanStatus = useMemo(() => {
@@ -2282,7 +2353,9 @@ function App() {
             onImportScheduleFile={handleScheduleFile} scheduleImportError={scheduleImportError}
             scheduleImportNotice={scheduleImportNotice}
             macrosfirstStatus={macrosfirstStatus} macrosfirstFetching={macrosfirstFetching}
-            macrosfirstError={macrosfirstError} onSyncMacrosFirst={syncMacrosFirst} macrosfirstLastAutoSync={macrosfirstLastAutoSync} />
+            macrosfirstError={macrosfirstError} onSyncMacrosFirst={syncMacrosFirstAndPush} macrosfirstLastAutoSync={macrosfirstLastAutoSync}
+            onSetMacrosfirstPushTargets={setMacrosfirstPushTargets} macrosfirstPushing={macrosfirstPushing}
+            macrosfirstPushError={macrosfirstPushError} />
         )}
         {tab === "import" && (
           <ImportTab onFile={handleCSVFile} csvPreview={csvPreview} colMap={colMap} setColMap={setColMap}
@@ -2303,12 +2376,12 @@ function App() {
           <div style={{ fontSize: 12.5, color: dim, padding: "40px 0", textAlign: "center" }}>Loading…</div>
         )}
         {tab === "dashboard" && (
-          <DashboardSyncBar onSync={syncAll} running={syncAllRunning || fetching || stravaFetching || macrosfirstFetching}
+          <DashboardSyncBar onSync={syncAll} running={syncAllRunning || fetching || stravaFetching || macrosfirstFetching || macrosfirstPushing}
             finishedAt={syncAllFinishedAt}
             sources={[
               { name: "Strava", connected: !!stravaStatus.connected, lastSynced: stravaLastFetched, error: stravaError },
               { name: "intervals.icu", connected: !!intervalsStatus.configured, lastSynced: lastFetched, error: fetchError },
-              { name: "MacrosFirst", connected: !!macrosfirstStatus.connected, lastSynced: macrosfirstLastAutoSync, error: macrosfirstError },
+              { name: "MacrosFirst", connected: !!macrosfirstStatus.connected, lastSynced: macrosfirstLastAutoSync, error: macrosfirstError || macrosfirstPushError },
             ]}
             onOpenSetup={() => setTab("setup")} />
         )}
@@ -2527,7 +2600,7 @@ function ScheduleImportPanel({ onImportFile, importFileError, importFileNotice }
   );
 }
 
-function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync }) {
+function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
   const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
   const units = profile.units || "metric";
   const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
@@ -2668,7 +2741,7 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
       </>) },
 
     { id: "macrosfirst", title: "Nutrition logging connection", icon: ICONS.upload,
-      keywords: "macrosfirst macros first api sync nutrition import automatic token",
+      keywords: "macrosfirst macros first api sync nutrition import automatic token push targets nutritional plan",
       summary: mfSummary,
       content: (<>
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
@@ -2696,9 +2769,35 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
                 ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}`
                 : "No automatic sync yet — runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click \"Sync now\"."}
             </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" }}>
+              <input type="checkbox" checked={!!macrosfirstStatus.pushTargets}
+                onChange={(e) => onSetMacrosfirstPushTargets(e.target.checked)} />
+              Push my daily targets to MacrosFirst on every sync
+            </label>
+            <div style={{ fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 }}>
+              Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst
+              Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday,
+              so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual.
+              Saved as <code>macrosfirst_push_targets</code> in <code>config.json</code>.
+            </div>
+            {macrosfirstStatus.pushTargets && (
+              <div style={{ marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono }}>
+                {macrosfirstPushing ? "Pushing targets…"
+                  : macrosfirstStatus.lastTargetPush
+                    ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} · ` +
+                      `${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` +
+                      (macrosfirstStatus.lastTargetPush.changed ? "" : " · already up to date")
+                    : "No push yet — happens on the next Sync."}
+              </div>
+            )}
+            {macrosfirstStatus.pushTargets && macrosfirstStatus.lastTargetPush?.previousMode &&
+              macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && (
+              <Banner kind="info">Your MacrosFirst plan was on {macrosfirstStatus.lastTargetPush.previousMode}; it's now Manual, with targets from this app.</Banner>
+            )}
           </div>
         )}
         {macrosfirstError && <Banner kind="error">{macrosfirstError}</Banner>}
+        {macrosfirstPushError && <Banner kind="error">{macrosfirstPushError}</Banner>}
       </>) },
 
     { id: "tuning", title: "Model tuning", icon: ICONS.gauge, iconColor: amber,

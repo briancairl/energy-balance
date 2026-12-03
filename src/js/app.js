@@ -892,6 +892,9 @@
     const [macrosfirstLastAutoSync, setMacrosfirstLastAutoSync] = useState(null);
     const [macrosfirstFetching, setMacrosfirstFetching] = useState(false);
     const [macrosfirstError, setMacrosfirstError] = useState(null);
+    const [macrosfirstPushError, setMacrosfirstPushError] = useState(null);
+    const [macrosfirstPushing, setMacrosfirstPushing] = useState(false);
+    const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
     const [imCal, setImCal] = useState(null);
     const [kcalOverrides, setKcalOverrides] = useState({});
     const [imCalibrating, setImCalibrating] = useState(false);
@@ -1255,12 +1258,39 @@
       await Promise.all([fetchIntervals(), fetchStrava()]);
       setTab("dashboard");
     }
+    function requestMacrosFirstTargetPush() {
+      if (macrosfirstStatus.connected && macrosfirstStatus.pushTargets) setMacrosfirstPushRequest((n) => n + 1);
+    }
+    async function syncMacrosFirstAndPush() {
+      await syncMacrosFirst();
+      requestMacrosFirstTargetPush();
+    }
+    async function setMacrosfirstPushTargets(enabled) {
+      if (enabled && !confirm(
+        "Write this app's daily calorie and macro targets into MacrosFirst every time you Sync (and on the nightly auto-sync)?\n\nMacrosFirst stores targets per weekday, so each sync rewrites the next 7 days. If your MacrosFirst plan is on Autopilot or Copilot, the first push switches it to Manual and MacrosFirst stops recalculating it weekly."
+      )) return;
+      setMacrosfirstPushError(null);
+      try {
+        const res = await fetch("/api/macrosfirst/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pushTargets: enabled })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Couldn't save the setting (${res.status}).`);
+        setMacrosfirstStatus((s) => ({ ...s, pushTargets: data.pushTargets }));
+        if (data.pushTargets) setMacrosfirstPushRequest((n) => n + 1);
+      } catch (e) {
+        setMacrosfirstPushError(e.message || "Couldn't save the setting.");
+      }
+    }
     const [syncAllRunning, setSyncAllRunning] = useState(false);
     const [syncAllFinishedAt, setSyncAllFinishedAt] = useState(null);
     async function syncAll() {
       setSyncAllRunning(true);
       try {
         await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
+        requestMacrosFirstTargetPush();
       } finally {
         setSyncAllRunning(false);
         setSyncAllFinishedAt((/* @__PURE__ */ new Date()).toISOString());
@@ -1538,6 +1568,42 @@
       }
       return days;
     }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, imCal, kcalOverrides]);
+    useEffect(() => {
+      if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
+      const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
+      const targets = {};
+      for (const r of dailyRows) {
+        if (r.date < todayKey) continue;
+        const t = { calories: r.target, protein: r.proteinTargetG, carbs: r.carbTargetG, fat: r.fatTargetG };
+        if (Object.values(t).every((v) => Number.isFinite(v) && v >= 0)) targets[r.date] = t;
+      }
+      if (!Object.keys(targets).length) {
+        setMacrosfirstPushError("No targets to send to MacrosFirst yet. Finish the athlete profile, then Sync again.");
+        return;
+      }
+      let cancelled = false;
+      setMacrosfirstPushing(true);
+      setMacrosfirstPushError(null);
+      (async () => {
+        try {
+          const res = await fetch("/api/macrosfirst/push-targets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ targets })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `Pushing targets to MacrosFirst failed (${res.status}).`);
+          if (!cancelled) setMacrosfirstStatus((s) => ({ ...s, lastTargetPush: data }));
+        } catch (e) {
+          if (!cancelled) setMacrosfirstPushError(e.message || "Couldn't reach the local server to push targets.");
+        } finally {
+          if (!cancelled) setMacrosfirstPushing(false);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }, [macrosfirstPushRequest]);
     const ironmanStatus = useMemo(() => {
       if (!imCalibrationReady(profile, imCal)) return null;
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
@@ -1718,8 +1784,11 @@
         macrosfirstStatus,
         macrosfirstFetching,
         macrosfirstError,
-        onSyncMacrosFirst: syncMacrosFirst,
-        macrosfirstLastAutoSync
+        onSyncMacrosFirst: syncMacrosFirstAndPush,
+        macrosfirstLastAutoSync,
+        onSetMacrosfirstPushTargets: setMacrosfirstPushTargets,
+        macrosfirstPushing,
+        macrosfirstPushError
       }
     ), tab === "import" && /* @__PURE__ */ React.createElement(
       ImportTab,
@@ -1762,12 +1831,12 @@
       DashboardSyncBar,
       {
         onSync: syncAll,
-        running: syncAllRunning || fetching || stravaFetching || macrosfirstFetching,
+        running: syncAllRunning || fetching || stravaFetching || macrosfirstFetching || macrosfirstPushing,
         finishedAt: syncAllFinishedAt,
         sources: [
           { name: "Strava", connected: !!stravaStatus.connected, lastSynced: stravaLastFetched, error: stravaError },
           { name: "intervals.icu", connected: !!intervalsStatus.configured, lastSynced: lastFetched, error: fetchError },
-          { name: "MacrosFirst", connected: !!macrosfirstStatus.connected, lastSynced: macrosfirstLastAutoSync, error: macrosfirstError }
+          { name: "MacrosFirst", connected: !!macrosfirstStatus.connected, lastSynced: macrosfirstLastAutoSync, error: macrosfirstError || macrosfirstPushError }
         ],
         onOpenSetup: () => setTab("setup")
       }
@@ -1986,8 +2055,8 @@
       ))
     ), importFileError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, importFileError), !importFileError && importFileNotice && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, importFileNotice));
   }
-  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync }) {
-    var _a, _b, _c;
+  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
+    var _a, _b, _c, _d;
     const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
     const units = profile.units || "metric";
     const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
@@ -2050,9 +2119,16 @@
         id: "macrosfirst",
         title: "Nutrition logging connection",
         icon: ICONS.upload,
-        keywords: "macrosfirst macros first api sync nutrition import automatic token",
+        keywords: "macrosfirst macros first api sync nutrition import automatic token push targets nutritional plan",
         summary: mfSummary,
-        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "MacrosFirst \u2014 pulls your daily log directly from MacrosFirst's personal API, through", /* @__PURE__ */ React.createElement("code", null, " server.py"), ". See ", /* @__PURE__ */ React.createElement("code", null, "config.example.json"), " for setup."), !macrosfirstStatus.checked ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connection\u2026") : macrosfirstStatus.unreachable ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the local server. Make sure you're running this page via ", /* @__PURE__ */ React.createElement("code", null, "python3 server.py"), ", not a plain file server.") : macrosfirstStatus.configError ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Not configured \u2014 add ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_api_token"), " to ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " and restart the server.") : /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Connected")), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onSyncMacrosFirst, disabled: macrosfirstFetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", macrosfirstFetching ? "Syncing\u2026" : "Sync now")), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstLastAutoSync ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}` : 'No automatic sync yet \u2014 runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click "Sync now".')), macrosfirstError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstError))
+        content: /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "MacrosFirst \u2014 pulls your daily log directly from MacrosFirst's personal API, through", /* @__PURE__ */ React.createElement("code", null, " server.py"), ". See ", /* @__PURE__ */ React.createElement("code", null, "config.example.json"), " for setup."), !macrosfirstStatus.checked ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking connection\u2026") : macrosfirstStatus.unreachable ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Can't reach the local server. Make sure you're running this page via ", /* @__PURE__ */ React.createElement("code", null, "python3 server.py"), ", not a plain file server.") : macrosfirstStatus.configError ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, "Not configured \u2014 add ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_api_token"), " to ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " and restart the server.") : /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Connected")), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: onSyncMacrosFirst, disabled: macrosfirstFetching }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.refresh, size: 13, color: ink }), " ", macrosfirstFetching ? "Syncing\u2026" : "Sync now")), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstLastAutoSync ? `Last automatic sync: ${new Date(macrosfirstLastAutoSync).toLocaleString()}` : 'No automatic sync yet \u2014 runs daily (set macrosfirst_sync_time in config.json, default 04:00), or click "Sync now".'), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
+          "input",
+          {
+            type: "checkbox",
+            checked: !!macrosfirstStatus.pushTargets,
+            onChange: (e) => onSetMacrosfirstPushTargets(e.target.checked)
+          }
+        ), "Push my daily targets to MacrosFirst on every sync"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 } }, "Writes this app's calorie, protein, carb and fat targets for today and the coming days into your MacrosFirst Nutritional Plan whenever you Sync, and on the nightly auto-sync. MacrosFirst keeps one set of targets per weekday, so each push rewrites the next 7 days. Turning this on switches an Autopilot or Copilot plan to Manual. Saved as ", /* @__PURE__ */ React.createElement("code", null, "macrosfirst_push_targets"), " in ", /* @__PURE__ */ React.createElement("code", null, "config.json"), "."), macrosfirstStatus.pushTargets && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8, marginLeft: 24, fontSize: 11.5, color: dim, fontFamily: mono } }, macrosfirstPushing ? "Pushing targets\u2026" : macrosfirstStatus.lastTargetPush ? `Last push: ${new Date(macrosfirstStatus.lastTargetPush.at).toLocaleString()} \xB7 ${Object.keys(macrosfirstStatus.lastTargetPush.pushed || {}).length} day(s)` + (macrosfirstStatus.lastTargetPush.changed ? "" : " \xB7 already up to date") : "No push yet \u2014 happens on the next Sync."), macrosfirstStatus.pushTargets && ((_b = macrosfirstStatus.lastTargetPush) == null ? void 0 : _b.previousMode) && macrosfirstStatus.lastTargetPush.previousMode !== "Manual" && macrosfirstStatus.lastTargetPush.changed && /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Your MacrosFirst plan was on ", macrosfirstStatus.lastTargetPush.previousMode, "; it's now Manual, with targets from this app.")), macrosfirstError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstError), macrosfirstPushError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, macrosfirstPushError))
       },
       {
         id: "tuning",
@@ -2139,13 +2215,13 @@
             format: (v) => `${v}g`,
             onCommit: (v) => setProfile((p) => ({ ...p, minFatG: v }))
           }
-        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing \u2014 this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100\u2013150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below).")), /* @__PURE__ */ React.createElement(Field, { label: `Carb-loading fat floor \u2014 ${(_b = profile.carbLoadFatFloorPct) != null ? _b : 10}% of Target` }, /* @__PURE__ */ React.createElement(
+        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Fat is normally floored at 20% of Target (ISSN's usual minimum), but a big carb pre-load day can still price it down near nothing \u2014 this flat gram floor backstops that for essential-fatty-acid and fat-soluble-vitamin intake. 100g defaults comfortably inside the ~100\u2013150g/day typical range for an athlete's calorie load. Doesn't apply on race carb-loading days (see below).")), /* @__PURE__ */ React.createElement(Field, { label: `Carb-loading fat floor \u2014 ${(_c = profile.carbLoadFatFloorPct) != null ? _c : 10}% of Target` }, /* @__PURE__ */ React.createElement(
           ConfirmRange,
           {
             min: "0",
             max: "20",
             step: "1",
-            value: (_c = profile.carbLoadFatFloorPct) != null ? _c : 10,
+            value: (_d = profile.carbLoadFatFloorPct) != null ? _d : 10,
             format: (v) => `${v}%`,
             onCommit: (v) => setProfile((p) => ({ ...p, carbLoadFatFloorPct: v }))
           }

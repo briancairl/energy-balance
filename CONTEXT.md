@@ -139,6 +139,26 @@ src/js/app.js` confirms the compiled output is valid JS.
   uses. Re-fetching already-synced dates is intentional (cheap, and picks up corrections made
   in MacrosFirst after the fact) rather than something to "optimize" into an incremental sync.
   Last-run timestamp recorded at store key `macrosfirst-last-auto-sync`.
+- **Push targets to MacrosFirst** (opt-in, `macrosfirst_push_targets`; toggle in Setup → Nutrition
+  logging connection, which writes config.json via `POST /api/macrosfirst/settings`). The API's
+  `POST /v1/nutritional-plan/` takes a Mon..Sun template (all 7 days, all 4 fields), not per-date
+  targets, so each push writes a rolling window: today's weekday and the next six get the targets
+  for those exact dates; weekdays the app has no target for (beyond `FORWARD_DAYS`) keep MacrosFirst's
+  current values. Targets are computed client-side (`dailyRows`), so after a Sync (dashboard
+  `syncAll()` or Setup "Sync now") the browser bumps `macrosfirstPushRequest`; an effect then sends
+  today..today+`FORWARD_DAYS` to `POST /api/macrosfirst/push-targets`. The server saves them at store key
+  `macrosfirst-target-plan` (so the nightly auto-sync re-pushes them once the day rolls over), merges
+  with `GET /v1/nutritional-plan/`, skips the POST if nothing changed, and records a summary at
+  `macrosfirst-target-push`. Writing switches an Autopilot/Copilot plan to Manual (MacrosFirst's
+  documented behaviour), hence opt-in plus a confirm dialog. Accounts without a Nutritional Plan
+  (`has_nutritional_plan: false`, still on the deprecated `/v1/goals/`) get an error, not a write.
+  Pure logic in `macrosfirst_targets.py` (tests: `test_macrosfirst_targets.py`).
+  **"Today" comes from the browser, not the server clock**: the Docker image has no timezone, so
+  `datetime.now()` is UTC, which is already tomorrow by the afternoon/evening in the Americas, and the
+  window used to skip today entirely. The push request carries `tzOffsetMin`, saved at
+  `macrosfirst-target-tz-offset` for the nightly re-push (`macrosfirst_local_today()`). After writing,
+  the server reads `GET /v1/days/{today}` back and reports `todayCheck`; a mismatch (MacrosFirst
+  keeping an already-started day's target) shows as a push error in Setup and the dashboard Sync bar.
 
 ## UI layout (Setup / Log)
 
@@ -399,6 +419,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `tls_enabled` / `tls_hostname` / `tls_port` | false / auto-detect / `port+1` | Tailscale HTTPS |
 | `macrosfirst_api_token` | — | MacrosFirst personal access token |
 | `macrosfirst_sync_time` | `"04:00"` | Daily auto-sync time (24h, local time) |
+| `macrosfirst_push_targets` | `false` | Push the app's daily targets into MacrosFirst's Nutritional Plan on Sync (toggle in Setup) |
 
 ## Known limitations / deliberately not built
 

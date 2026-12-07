@@ -10,5 +10,6 @@
   "tls_hostname": "",
   "tls_port": 8082,
   "macrosfirst_api_token": "",
-  "macrosfirst_sync_time": "04:00"
+  "macrosfirst_sync_time": "04:00",
+  "macrosfirst_push_targets": false
 }

@@ -100,6 +100,11 @@ MacrosFirst (optional):
   3. Restart the server, open Setup → Nutrition logging connection, and click "Sync now" — or just
      wait for the nightly automatic sync (macrosfirst_sync_time in
      config.json, default 04:00).
+  4. Optional: tick "Push my daily targets to MacrosFirst on every sync"
+     in that same panel (or set macrosfirst_push_targets: true in
+     config.json) to write this app's targets into your MacrosFirst
+     Nutritional Plan on every Sync and nightly auto-sync. This switches an
+     Autopilot/Copilot plan to Manual.
 """
 
 import base64
@@ -121,6 +126,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import schedule_sync
 import ironman_calibrate
 import expenditure_audit
+import macrosfirst_targets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -470,7 +476,18 @@ def get_macrosfirst_config():
     token = cfg.get("macrosfirst_api_token")
     if not token:
         return None
-    return {"token": token, "sync_time": cfg.get("macrosfirst_sync_time") or "04:00"}
+    return {"token": token, "sync_time": cfg.get("macrosfirst_sync_time") or "04:00",
+            "push_targets": cfg.get("macrosfirst_push_targets") is True}
+
+
+def set_macrosfirst_push_targets(enabled):
+    """Persists the push-targets flag into config.json (the same file the
+    server already writes for generated login credentials), so the UI toggle
+    and a hand edit of config.json are the same setting."""
+    with _json_lock:
+        cfg = load_json(CONFIG_PATH, {})
+        cfg["macrosfirst_push_targets"] = bool(enabled)
+        save_json(CONFIG_PATH, cfg)
 
 
 # Nutrient-map keys (USDA codes, per the MacrosFirst API's DayResponse.nutrients)
@@ -503,6 +520,95 @@ def fetch_macrosfirst_days(token, from_date, to_date):
     well above MACROSFIRST_SYNC_LOOKBACK_DAYS."""
     url = f"{MACROSFIRST_API}/v1/days?from_date={from_date}&to_date={to_date}"
     return http_get_json(url, token)
+
+
+def http_post_json(url, token, payload):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), method="POST",
+        headers={**OUTBOUND_HEADERS, "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode())
+
+
+def macrosfirst_local_today(tz_offset_min):
+    """The athlete's calendar date. The server can't use its own clock: the
+    Docker image has no timezone configured, so datetime.now() is UTC, which
+    is already "tomorrow" by afternoon/evening in the Americas. That made
+    the push window start a day late and skip today entirely. The browser
+    sends its UTC offset with each push; it's saved so the nightly re-push
+    (no browser involved) uses the same local date."""
+    if isinstance(tz_offset_min, (int, float)) and not isinstance(tz_offset_min, bool) and abs(tz_offset_min) <= 14 * 60:
+        return (datetime.utcnow() + timedelta(minutes=tz_offset_min)).date()
+    return datetime.now().date()
+
+
+def push_macrosfirst_targets(mcfg, target_plan=None, tz_offset_min=None):
+    """Writes the app's macro targets for today..today+6 into the user's
+    MacrosFirst Nutritional Plan (see macrosfirst_targets for why it's a
+    rolling weekday window). `target_plan` ({date: targets}) is what the
+    browser just computed; it's saved to the store first so the nightly
+    auto-sync can re-push it once the day rolls over. With no plan given,
+    the saved one is used. Returns a summary dict; the same summary is kept
+    at store key macrosfirst-target-push. Skips the POST when MacrosFirst
+    already holds these exact targets."""
+    if target_plan is not None:
+        def save_plan(s):
+            s["macrosfirst-target-plan"] = target_plan
+            if tz_offset_min is not None:
+                s["macrosfirst-target-tz-offset"] = tz_offset_min
+            return s
+        update_store(save_plan)
+    else:
+        target_plan = load_store().get("macrosfirst-target-plan") or {}
+    if tz_offset_min is None:
+        tz_offset_min = load_store().get("macrosfirst-target-tz-offset")
+
+    today = macrosfirst_local_today(tz_offset_min)
+    if not any(macrosfirst_targets.clean_targets(target_plan.get((today + timedelta(days=i)).isoformat()))
+               for i in range(macrosfirst_targets.PUSH_WINDOW_DAYS)):
+        raise ValueError("No targets for the coming week yet — open the dashboard and Sync once.")
+
+    user = http_get_json(f"{MACROSFIRST_API}/v1/users/", mcfg["token"])
+    if not user.get("has_nutritional_plan"):
+        raise ValueError("This MacrosFirst account has no Nutritional Plan yet (it still uses the older "
+                         "scheduled goals, which this app doesn't write). Set up a plan in the MacrosFirst app first.")
+    plan = http_get_json(f"{MACROSFIRST_API}/v1/nutritional-plan/", mcfg["token"])
+    current = plan.get("schedule") or {}
+    schedule, pushed = macrosfirst_targets.build_week_schedule(current, target_plan, today)
+    previous_mode = plan.get("mode")
+    changed = not macrosfirst_targets.schedules_equal(current, schedule) or previous_mode != 2
+    if changed:
+        http_post_json(f"{MACROSFIRST_API}/v1/nutritional-plan/", mcfg["token"], {"schedule": schedule})
+    # Read today back, so the UI can say so if MacrosFirst keeps an older
+    # target for a day that's already started instead of taking the new one.
+    today_key = today.isoformat()
+    want = schedule[macrosfirst_targets.WEEKDAYS[today.weekday()]]
+    today_goal = None
+    try:
+        today_goal = (http_get_json(f"{MACROSFIRST_API}/v1/days/{today_key}", mcfg["token"]) or {}).get("goal")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        print(f"[macrosfirst-push] couldn't read back {today_key}: {e}")
+    today_check = None
+    if today_goal is not None:
+        got = {f: today_goal.get(f) for f in macrosfirst_targets.FIELDS}
+        today_check = {
+            "date": today_key, "sent": want, "macrosfirst": got,
+            "matches": all(got[f] is not None and abs(float(got[f]) - float(want[f])) <= 1 for f in macrosfirst_targets.FIELDS),
+        }
+    summary = {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "changed": changed,
+        "previousMode": macrosfirst_targets.PLAN_MODES.get(previous_mode, previous_mode),
+        "today": today_key,
+        "todayCheck": today_check,
+        "pushed": {d: {"weekday": wd, **schedule[wd]} for d, wd in pushed.items()},
+    }
+
+    def save_summary(s):
+        s["macrosfirst-target-push"] = summary
+        return s
+    update_store(save_summary)
+    return summary
 
 
 def normalize_nutrition_entry(raw):
@@ -579,6 +685,10 @@ def macrosfirst_auto_sync_loop():
         try:
             updates = sync_macrosfirst(mcfg)
             print(f"[macrosfirst-sync] imported {len(updates)} day(s)")
+            if mcfg.get("push_targets"):
+                summary = push_macrosfirst_targets(mcfg)
+                print(f"[macrosfirst-sync] targets pushed for {len(summary['pushed'])} day(s)"
+                      f"{'' if summary['changed'] else ' (already up to date)'}")
         except urllib.error.HTTPError as e:
             print(f"[macrosfirst-sync] failed: MacrosFirst API error {e.code}: {e.read().decode()}")
         except Exception as e:
@@ -887,7 +997,9 @@ class Handler(BaseHTTPRequestHandler):
             mcfg = get_macrosfirst_config()
             if not mcfg:
                 return self._send_json({"connected": False, "configError": True})
-            return self._send_json({"connected": True})
+            store = load_store()
+            return self._send_json({"connected": True, "pushTargets": mcfg["push_targets"],
+                                    "lastTargetPush": store.get("macrosfirst-target-push")})
 
         if path == "/api/strava/status":
             cfg = get_config()
@@ -1352,6 +1464,53 @@ class Handler(BaseHTTPRequestHandler):
                 reason = getattr(e, "reason", e)
                 return self._send_json({"error": f"Couldn't reach MacrosFirst: {reason}"}, 502)
             return self._send_json({"ok": True, "count": len(updates), "days": updates})
+
+        if path == "/api/macrosfirst/settings":
+            if not get_macrosfirst_config():
+                return self._send_json({"error": "MacrosFirst not configured. Add macrosfirst_api_token to config.json."}, 500)
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict) or not isinstance(body.get("pushTargets"), bool):
+                return self._send_json({"error": "'pushTargets' must be true or false"}, 400)
+            set_macrosfirst_push_targets(body["pushTargets"])
+            return self._send_json({"ok": True, "pushTargets": body["pushTargets"]})
+
+        # Body: {"targets": {"YYYY-MM-DD": {calories, protein, carbs, fat}}},
+        # the browser's own per-date targets (they're computed client-side in
+        # dailyRows). Refused while the config flag is off, so nothing reaches
+        # MacrosFirst unless the user opted in.
+        if path == "/api/macrosfirst/push-targets":
+            mcfg = get_macrosfirst_config()
+            if not mcfg:
+                return self._send_json({"error": "MacrosFirst not configured. Add macrosfirst_api_token to config.json."}, 500)
+            if not mcfg["push_targets"]:
+                return self._send_json({"error": "Pushing targets to MacrosFirst is turned off (macrosfirst_push_targets)."}, 409)
+            try:
+                body = self._read_json_body()
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            target_plan = macrosfirst_targets.clean_target_plan((body or {}).get("targets") if isinstance(body, dict) else None)
+            if not target_plan:
+                return self._send_json({"error": "'targets' must map dates to {calories, protein, carbs, fat}"}, 400)
+            # Optional: a page loaded before this field existed (a tab or
+            # installed app left open across an update) doesn't send it.
+            # Missing or bad -> None, and push_macrosfirst_targets falls back
+            # to the last offset a browser sent, then the server clock.
+            tz_offset_min = body.get("tzOffsetMin")
+            if isinstance(tz_offset_min, bool) or not isinstance(tz_offset_min, (int, float)) or abs(tz_offset_min) > 14 * 60:
+                tz_offset_min = None
+            try:
+                summary = push_macrosfirst_targets(mcfg, target_plan, tz_offset_min)
+            except ValueError as e:
+                return self._send_json({"error": str(e)}, 409)
+            except urllib.error.HTTPError as e:
+                return self._send_json({"error": f"MacrosFirst API error {e.code}: {e.read().decode()}"}, 502)
+            except (urllib.error.URLError, OSError) as e:
+                reason = getattr(e, "reason", e)
+                return self._send_json({"error": f"Couldn't reach MacrosFirst: {reason}"}, 502)
+            return self._send_json({"ok": True, **summary})
 
         # Lets the browser's own file picker/drop zone (ScheduleTab) trigger
         # the same import schedule_sources_sync_loop does automatically in

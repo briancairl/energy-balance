@@ -9,7 +9,8 @@
     YAxis,
     CartesianGrid,
     Tooltip,
-    ReferenceLine
+    ReferenceLine,
+    ResponsiveContainer
   } = Recharts;
   const Papa = window.Papa;
   const ink = "var(--ink)";
@@ -396,6 +397,162 @@
   }
   function getRaces(schedule) {
     return schedule.filter((s) => s.kind === "race");
+  }
+  function weekdayOfKey(key) {
+    return (/* @__PURE__ */ new Date(`${key}T12:00:00Z`)).getUTCDay();
+  }
+  function weekStartKey(key) {
+    return shiftDateKey(key, -weekdayOfKey(key));
+  }
+  let scheduleIdSeq = 0;
+  function newScheduleId() {
+    scheduleIdSeq = (scheduleIdSeq + 1) % 1e6;
+    return `${Date.now()}-${scheduleIdSeq}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+  function plannedOccurrence(s, date) {
+    return {
+      key: `${s.id}@${date}`,
+      id: s.id,
+      date,
+      recurring: s.kind !== "single",
+      activityType: s.activityType,
+      zone: s.zone,
+      durationMin: s.durationMin || 0,
+      notes: s.notes || "",
+      source: s.source || null,
+      entry: s
+    };
+  }
+  function expandPlannedOccurrences(schedule, fromKey, toKey) {
+    const out = [];
+    for (const s of schedule) {
+      if (s.kind === "race") continue;
+      if (s.kind === "single") {
+        if (s.date >= fromKey && s.date <= toKey) out.push(plannedOccurrence(s, s.date));
+        continue;
+      }
+      if (!Array.isArray(s.daysOfWeek) || !s.startDate) continue;
+      const start = s.startDate > fromKey ? s.startDate : fromKey;
+      const end = s.endDate && s.endDate < toKey ? s.endDate : toKey;
+      for (let k = start; k <= end; k = shiftDateKey(k, 1)) {
+        if (!s.daysOfWeek.includes(weekdayOfKey(k))) continue;
+        if (Array.isArray(s.skipDates) && s.skipDates.includes(k)) continue;
+        out.push(plannedOccurrence(s, k));
+      }
+    }
+    out.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+    return out;
+  }
+  function actualOccurrences(activityLibrary, fromKey, toKey) {
+    return activityLibrary.filter((a) => a.date >= fromKey && a.date <= toKey).map((a) => ({
+      key: a.key,
+      date: a.date,
+      actual: true,
+      activityType: a.activityType,
+      zone: a.zone,
+      durationMin: a.durationMin,
+      notes: a.name,
+      activity: a
+    })).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  }
+  function quantizeMinutes(min, step, mode = "nearest") {
+    if (!step) return min;
+    const f = mode === "up" ? Math.ceil : mode === "down" ? Math.floor : Math.round;
+    return Math.max(step, f(min / step) * step);
+  }
+  function detachFromSource(s) {
+    if (!s.source) return s;
+    const { source, ...rest } = s;
+    return { ...rest, editedFrom: source };
+  }
+  function singleFromOccurrence(o, date, durationMin) {
+    const e = {
+      id: newScheduleId(),
+      kind: "single",
+      activityType: o.activityType,
+      zone: o.zone,
+      durationMin,
+      date,
+      notes: o.notes || ""
+    };
+    if (o.actual) {
+      const a = o.activity;
+      e.sourceActivity = { key: a.key, date: a.date, name: a.name, durationMin: a.durationMin, kcal: a.kcal, intensityFactor: a.intensityFactor };
+    } else if (o.entry) {
+      if (o.entry.sourceActivity) e.sourceActivity = o.entry.sourceActivity;
+      if (o.entry.fuel) e.fuel = o.entry.fuel;
+      if (o.entry.key === true) e.key = true;
+    }
+    return e;
+  }
+  function addSkipDates(s, dates) {
+    return { ...s, skipDates: Array.from(/* @__PURE__ */ new Set([...s.skipDates || [], ...dates])).sort() };
+  }
+  function designerDelete(schedule, occs) {
+    const singles = /* @__PURE__ */ new Set();
+    const skips = /* @__PURE__ */ new Map();
+    for (const o of occs) {
+      if (o.actual) continue;
+      if (o.recurring) (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
+      else singles.add(o.id);
+    }
+    return schedule.filter((s) => s.kind === "race" || !singles.has(s.id)).map((s) => s.kind !== "race" && skips.has(s.id) ? addSkipDates(s, skips.get(s.id)) : s);
+  }
+  function designerAdjust(schedule, occs, fn) {
+    const singles = /* @__PURE__ */ new Map();
+    const skips = /* @__PURE__ */ new Map();
+    const added = [];
+    for (const o of occs) {
+      if (o.actual) continue;
+      const next = Math.max(0, Math.round(fn(o.durationMin)));
+      if (next === o.durationMin) continue;
+      if (o.recurring) {
+        (skips.get(o.id) || skips.set(o.id, []).get(o.id)).push(o.date);
+        added.push(singleFromOccurrence(o, o.date, next));
+      } else singles.set(o.id, next);
+    }
+    const out = schedule.map((s) => {
+      if (s.kind === "race") return s;
+      if (singles.has(s.id)) return { ...detachFromSource(s), durationMin: singles.get(s.id) };
+      if (skips.has(s.id)) return addSkipDates(s, skips.get(s.id));
+      return s;
+    });
+    return { schedule: out.concat(added), changed: singles.size + added.length };
+  }
+  function designerCopyPlan(occs, { offsetDays, blockDays, reps, scalePct, progressPct, quantStep, quantMode }) {
+    const out = [];
+    for (let r = 0; r < reps; r++) {
+      const factor = scalePct / 100 * Math.pow(1 + progressPct / 100, r);
+      for (const o of occs) {
+        const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
+        if (dur <= 0) continue;
+        out.push({ occ: o, date: shiftDateKey(o.date, offsetDays + r * blockDays), durationMin: dur, rep: r });
+      }
+    }
+    return out;
+  }
+  function designerCopy(schedule, plan, targetFrom, targetTo, replace) {
+    const base = replace ? designerDelete(schedule, expandPlannedOccurrences(schedule, targetFrom, targetTo)) : schedule;
+    return base.concat(plan.map((p) => singleFromOccurrence(p.occ, p.date, p.durationMin)));
+  }
+  function expandRepeatingToSingles(entry) {
+    const out = [];
+    if (!entry.endDate) return out;
+    for (let k = entry.startDate; k <= entry.endDate; k = shiftDateKey(k, 1)) {
+      if (!entry.daysOfWeek.includes(weekdayOfKey(k))) continue;
+      const e = {
+        id: newScheduleId(),
+        kind: "single",
+        activityType: entry.activityType,
+        zone: entry.zone,
+        durationMin: entry.durationMin,
+        date: k,
+        notes: entry.notes || ""
+      };
+      if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
+      out.push(e);
+    }
+    return out;
   }
   function getUpcomingRace(schedule, dateStr) {
     const races = getRaces(schedule).filter((s) => s.raceDate >= dateStr);
@@ -813,6 +970,9 @@
     search: "M11 19a8 8 0 100-16 8 8 0 000 16zM21 21l-4.35-4.35",
     chevronRight: "M9 18l6-6-6-6",
     chevronLeft: "M15 18l-6-6 6-6",
+    barChart: "M12 20V10M18 20V4M6 20v-4",
+    copy: "M20 9h-9a2 2 0 00-2 2v9a2 2 0 002 2h9a2 2 0 002-2v-9a2 2 0 00-2-2zM5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1",
+    undo: "M3 7v6h6M21 17a9 9 0 00-15-6.7L3 13",
     database: "M12 8c4.97 0 9-1.34 9-3s-4.03-3-9-3-9 1.34-9 3 4.03 3 9 3zM21 12c0 1.66-4 3-9 3s-9-1.34-9-3M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"
   };
   const SEVERITY_COLOR = { low: cyan, medium: amber, high: coral };
@@ -1664,6 +1824,7 @@
       { id: "setup", label: "Setup", icon: ICONS.settings },
       { id: "import", label: "Log", icon: ICONS.upload },
       { id: "schedule", label: "Schedule", icon: ICONS.calendar },
+      { id: "designer", label: "Designer", icon: ICONS.barChart },
       { id: "dashboard", label: "Dashboard", icon: ICONS.activity }
     ].map(({ id, label, icon }) => /* @__PURE__ */ React.createElement("div", { key: id, className: `navbtn ${tab === id ? "active" : ""}`, onClick: () => setTab(id) }, /* @__PURE__ */ React.createElement(Icon, { path: icon, size: 14 }), " ", label)), /* @__PURE__ */ React.createElement(
       "div",
@@ -1746,6 +1907,23 @@
       ScheduleTab,
       {
         schedule,
+        onAdd: addScheduleEntry,
+        onUpdate: updateScheduleEntry,
+        onDelete: deleteScheduleEntry,
+        stravaData,
+        intervalsData,
+        matchOverrides,
+        onSetMatchOverride: setScheduleMatchOverride,
+        profile,
+        setProfile,
+        weightLog,
+        matchedKcalRates
+      }
+    ), tab === "designer" && /* @__PURE__ */ React.createElement(
+      TrainingDesignerTab,
+      {
+        schedule,
+        onReplaceSchedule: saveSchedule,
         onAdd: addScheduleEntry,
         onUpdate: updateScheduleEntry,
         onDelete: deleteScheduleEntry,
@@ -2877,7 +3055,17 @@
     if (s.kind === "race") return s.notes || `${s.activityType} race`;
     return `${s.activityType} Z${s.zone} \xB7 ${s.durationMin} min${s.notes ? ` \xB7 ${s.notes}` : ""}`;
   }
-  function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onCancel, onDelete }) {
+  function ScheduleEntryEditor({
+    initialForm,
+    isEdit,
+    activityLibrary,
+    onSave,
+    onCancel,
+    onDelete,
+    allowedKinds = ["single", "race"],
+    requireEndDate = false,
+    saveLabel = null
+  }) {
     var _a;
     const [form, setForm] = useState(initialForm);
     const [error, setError] = useState(null);
@@ -2906,11 +3094,23 @@
         setError("Pick at least one day of the week.");
         return;
       }
+      if (form.kind === "recurring" && requireEndDate) {
+        if (!form.endDate) {
+          setError("Pick an end date.");
+          return;
+        }
+        if (form.endDate < form.startDate) {
+          setError("The end date is before the start date.");
+          return;
+        }
+        onSave(scheduleEntryFromForm({ ...form, ongoing: false }));
+        return;
+      }
       onSave(scheduleEntryFromForm(form));
     }
     return /* @__PURE__ */ React.createElement("div", { onKeyDown: (e) => {
       if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target.type !== "checkbox") handleSubmit();
-    } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, form.kind === "race" ? "A one-off event on a specific date. Training in the taper window before it is automatically scaled down, and carbs load up in the final days." : form.kind === "single" ? "A single session on one specific date \u2014 doesn't repeat, and won't affect any other day." : /* @__PURE__ */ React.createElement(React.Fragment, null, "Repeats on the days you pick, within the date range. Projects up to ", FORWARD_DAYS, " days ahead on the dashboard as an estimate \u2014 once a real activity syncs in for that day, it takes over automatically.")), !isEdit && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, marginBottom: 16 } }, /* @__PURE__ */ React.createElement(
+    } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, form.kind === "race" ? "A one-off event on a specific date. Training in the taper window before it is automatically scaled down, and carbs load up in the final days." : form.kind === "single" ? "A single session on one specific date \u2014 doesn't repeat, and won't affect any other day." : requireEndDate ? "Adds one single session on each picked weekday between the start and end dates. Each one can then be edited, scaled or removed on its own." : /* @__PURE__ */ React.createElement(React.Fragment, null, "Repeats on the days you pick, within the date range. Projects up to ", FORWARD_DAYS, " days ahead on the dashboard as an estimate \u2014 once a real activity syncs in for that day, it takes over automatically.")), !isEdit && allowedKinds.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, marginBottom: 16 } }, allowedKinds.includes("recurring") && /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -2919,7 +3119,7 @@
       },
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.calendar, size: 13, color: form.kind === "recurring" ? ink : dim }),
       " Recurring session"
-    ), /* @__PURE__ */ React.createElement(
+    ), allowedKinds.includes("single") && /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -2928,7 +3128,7 @@
       },
       /* @__PURE__ */ React.createElement(Icon, { path: ICONS.calendar, size: 13, color: form.kind === "single" ? ink : dim }),
       " Single session"
-    ), /* @__PURE__ */ React.createElement(
+    ), allowedKinds.includes("race") && /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -2985,11 +3185,11 @@
         className: "inp",
         type: "date",
         value: form.endDate,
-        disabled: form.ongoing,
+        disabled: form.ongoing && !requireEndDate,
         onChange: (e) => setForm((f) => ({ ...f, endDate: e.target.value })),
-        style: { opacity: form.ongoing ? 0.5 : 1 }
+        style: { opacity: form.ongoing && !requireEndDate ? 0.5 : 1 }
       }
-    ))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
+    ))), !requireEndDate && /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -2998,7 +3198,7 @@
         style: { background: "none", border: "none", color: dim, cursor: "pointer", padding: 0, fontSize: 13, lineHeight: 1 }
       },
       "\xD7"
-    )))), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, marginTop: 18 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: handleSubmit }, isEdit ? "Save changes" : form.kind === "race" ? "Add race" : "Add to schedule"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onCancel }, "Cancel"), onDelete && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onDelete, style: { marginLeft: "auto", color: coral, borderColor: coral, display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral }), " Delete")));
+    )))), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, marginTop: 18 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: handleSubmit }, saveLabel || (isEdit ? "Save changes" : form.kind === "race" ? "Add race" : "Add to schedule")), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onCancel }, "Cancel"), onDelete && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onDelete, style: { marginLeft: "auto", color: coral, borderColor: coral, display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral }), " Delete")));
   }
   function ScheduleTab({
     schedule,
@@ -3012,7 +3212,12 @@
     profile,
     setProfile,
     weightLog,
-    matchedKcalRates
+    matchedKcalRates,
+    // Training designer embedding: show just this one week (a Sunday key) in
+    // Week view, without the view switcher / week navigation / list button,
+    // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
+    embedWeekStart = null,
+    highlightKeys = null
   }) {
     var _a;
     const [editor, setEditor] = useState(null);
@@ -3068,8 +3273,9 @@
       const { id, ...rest } = entry;
       onUpdate(id, { ...rest, skipDates: Array.from(/* @__PURE__ */ new Set([...entry.skipDates || [], dateKey])).sort() });
     }
-    const calendarStart = daysAgo((/* @__PURE__ */ new Date()).getDay() - (calView === "week" ? weekOffset * 7 : 0));
-    const calendarLength = calView === "week" ? 7 : 28;
+    const embedded = !!embedWeekStart;
+    const calendarStart = embedded ? /* @__PURE__ */ new Date(embedWeekStart + "T00:00:00") : daysAgo((/* @__PURE__ */ new Date()).getDay() - (calView === "week" ? weekOffset * 7 : 0));
+    const calendarLength = embedded || calView === "week" ? 7 : 28;
     const calendarDays = [];
     for (let i = 0; i < calendarLength; i++) {
       const d = new Date(calendarStart);
@@ -3099,7 +3305,7 @@
       });
     }
     const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
-    const isWeekView = calView === "week";
+    const isWeekView = embedded || calView === "week";
     const weekRelLabel = weekOffset === 0 ? "This week" : weekOffset === 1 ? "Next week" : weekOffset === -1 ? "Last week" : weekOffset > 0 ? `In ${weekOffset} weeks` : `${-weekOffset} weeks ago`;
     const rangeLabel = isWeekView ? weekRelLabel : "Next 4 weeks";
     useEffect(() => {
@@ -3107,7 +3313,7 @@
       const el = weekListRef.current && weekListRef.current.querySelector('[data-today="true"]');
       if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }, [scrollTodayTick]);
-    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(420px, 100%), 1fr))", alignItems: "start", gridAutoFlow: "dense" } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.calendar, size: 16, color: cyan }), " Calendar"), /* @__PURE__ */ React.createElement("div", { role: "tablist", "aria-label": "Calendar view", style: { display: "flex", gap: 4 } }, [["month", "Month"], ["week", "Week"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(420px, 100%), 1fr))", alignItems: "start", gridAutoFlow: "dense" } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.calendar, size: 16, color: cyan }), embedded ? `Week of ${calendarDays[0].date.toLocaleDateString(void 0, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}` : "Calendar"), !embedded && /* @__PURE__ */ React.createElement("div", { role: "tablist", "aria-label": "Calendar view", style: { display: "flex", gap: 4 } }, [["month", "Month"], ["week", "Week"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
       "button",
       {
         key: id,
@@ -3124,7 +3330,7 @@
         style: { padding: "6px 11px", fontSize: 12 }
       },
       label
-    ))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => openAdd(null), style: { padding: "7px 12px", fontSize: 12 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 13, color: ink }), " Add"), /* @__PURE__ */ React.createElement(
+    ))), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: () => openAdd(null), style: { padding: "7px 12px", fontSize: 12 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 13, color: ink }), " Add"), !embedded && /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -3149,7 +3355,7 @@
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " tapering"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned")), isWeekView && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " tapering"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned")), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -3185,21 +3391,30 @@
         const isPast = day.key < todayKey;
         const isFirstOfMonth = day.date.getDate() === 1;
         function plannedChip(planned, i, isGroup) {
-          return /* @__PURE__ */ React.createElement("div", { key: `p${i}`, className: "cal-chip-wrap" }, plannedChipBody(planned, isGroup), /* @__PURE__ */ React.createElement(
-            "button",
+          return /* @__PURE__ */ React.createElement(
+            "div",
             {
-              type: "button",
-              className: "chip-del",
-              "aria-label": "Remove from schedule",
-              title: planned.isRace ? "Remove this race" : "Remove this session",
-              onClick: (e) => {
-                e.stopPropagation();
-                setConfirmDelete({ planned, dateKey: day.key });
-              },
-              style: { position: "absolute", right: 1, top: "50%", transform: "translateY(-50%)", background: panel, border: `1px solid ${line}`, borderRadius: 3, padding: 2, cursor: "pointer", display: "flex", lineHeight: 0 }
+              key: `p${i}`,
+              className: "cal-chip-wrap",
+              style: highlightKeys && !planned.isRace && highlightKeys.has(`${planned.id}@${day.key}`) ? { outline: `2px solid ${paper}`, outlineOffset: 1, borderRadius: 3 } : void 0
             },
-            /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 9, color: coral })
-          ));
+            plannedChipBody(planned, isGroup),
+            /* @__PURE__ */ React.createElement(
+              "button",
+              {
+                type: "button",
+                className: "chip-del",
+                "aria-label": "Remove from schedule",
+                title: planned.isRace ? "Remove this race" : "Remove this session",
+                onClick: (e) => {
+                  e.stopPropagation();
+                  setConfirmDelete({ planned, dateKey: day.key });
+                },
+                style: { position: "absolute", right: 1, top: "50%", transform: "translateY(-50%)", background: panel, border: `1px solid ${line}`, borderRadius: 3, padding: 2, cursor: "pointer", display: "flex", lineHeight: 0 }
+              },
+              /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 9, color: coral })
+            )
+          );
         }
         function plannedChipBody(planned, isGroup) {
           const onClick = (e) => {
@@ -3513,6 +3728,426 @@
     if (!entries.length) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, empty);
     const iconBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim };
     return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
+  }
+  const DESIGNER_QUANT_STEPS = [0, 5, 10, 15, 30];
+  const DESIGNER_WEEK_COUNTS = [8, 12, 16, 26, 52];
+  function fmtWeekKey(key, withYear = false) {
+    return (/* @__PURE__ */ new Date(key + "T00:00:00")).toLocaleDateString(void 0, withYear ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" });
+  }
+  function fmtHours(min) {
+    const h = Math.floor(min / 60), m = Math.round(min % 60);
+    return h ? `${h}h${m ? ` ${String(m).padStart(2, "0")}m` : ""}` : `${m}m`;
+  }
+  function sumMinutes(list, fn = (o) => o.durationMin) {
+    return list.reduce((s, o) => s + fn(o), 0);
+  }
+  function DesignerTooltip({ active, payload, label }) {
+    if (!active || !payload || !payload.length) return null;
+    const row = payload[0].payload;
+    return /* @__PURE__ */ React.createElement("div", { style: { background: panel2, border: `1px solid ${line}`, borderRadius: 4, padding: "10px 12px", fontFamily: mono, fontSize: 12, color: paper } }, /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginBottom: 6 } }, "Week of ", fmtWeekKey(label, true)), ACTIVITY_TYPES.filter((t) => row[t] > 0).map((t) => /* @__PURE__ */ React.createElement("div", { key: t, style: { display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }), t), /* @__PURE__ */ React.createElement("span", null, fmtHours(row[t] * 60)))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", justifyContent: "space-between", gap: 16, marginTop: 4, paddingTop: 4, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("span", null, "Total \xB7 ", row.count, " session", row.count === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", null, fmtHours(row.total * 60))), row.races.map((r) => /* @__PURE__ */ React.createElement("div", { key: r.id, style: { display: "flex", alignItems: "center", gap: 6, marginTop: 4, color: paper } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 11, color: gold }), " ", r.notes || r.activityType, " \xB7 ", r.raceDate)), /* @__PURE__ */ React.createElement("div", { style: { color: dim, marginTop: 6, fontSize: 10.5 } }, "click to select \xB7 shift-click to extend"));
+  }
+  function DesignerWeekTick({ x, y, payload, index, step, raceWeeks, selFromWk, selToWk }) {
+    const wk = payload.value;
+    const inSel = selFromWk && wk >= selFromWk && wk <= selToWk;
+    const showDate = index % step === 0;
+    return /* @__PURE__ */ React.createElement("g", { transform: `translate(${x},${y})` }, showDate && /* @__PURE__ */ React.createElement("text", { dy: 12, textAnchor: "middle", fill: inSel ? paper : dim, fontSize: 11, fontFamily: mono, fontWeight: inSel ? 700 : 400 }, fmtWeekKey(wk)), raceWeeks.has(wk) && /* @__PURE__ */ React.createElement("text", { dy: 26, textAnchor: "middle", fontSize: 11 }, "\u{1F3C6}"));
+  }
+  function ChipToggle({ on, onClick, children, color, title }) {
+    return /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        onClick,
+        title,
+        "aria-pressed": on,
+        style: {
+          padding: "5px 9px",
+          borderRadius: 4,
+          fontSize: 11.5,
+          fontWeight: 600,
+          cursor: "pointer",
+          border: `1px solid ${on ? color || cyan : line}`,
+          background: on ? panel2 : "transparent",
+          color: on ? paper : dim,
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 5,
+          opacity: on ? 1 : 0.7
+        }
+      },
+      children
+    );
+  }
+  function TrainingDesignerTab({
+    schedule,
+    onReplaceSchedule,
+    onAdd,
+    onUpdate,
+    onDelete,
+    stravaData,
+    intervalsData,
+    matchOverrides,
+    onSetMatchOverride,
+    profile,
+    setProfile,
+    weightLog,
+    matchedKcalRates
+  }) {
+    const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
+    const thisWeek = weekStartKey(todayKey);
+    const [source, setSource] = useState("planned");
+    const [chartWeeks, setChartWeeks] = useState(16);
+    const [chartFrom, setChartFrom] = useState(() => shiftDateKey(thisWeek, -7 * 8));
+    const [sel, setSel] = useState(null);
+    const [typeFilter, setTypeFilter] = useState(() => new Set(ACTIVITY_TYPES));
+    const [zoneFilter, setZoneFilter] = useState(() => /* @__PURE__ */ new Set([1, 2, 3, 4, 5]));
+    const [dayFilter, setDayFilter] = useState(() => /* @__PURE__ */ new Set([0, 1, 2, 3, 4, 5, 6]));
+    const [minDur, setMinDur] = useState("");
+    const [maxDur, setMaxDur] = useState("");
+    const [excluded, setExcluded] = useState(() => /* @__PURE__ */ new Set());
+    const [op, setOp] = useState("adjust");
+    const [scalePct, setScalePct] = useState("100");
+    const [quantStep, setQuantStep] = useState(0);
+    const [quantMode, setQuantMode] = useState("nearest");
+    const [copyTarget, setCopyTarget] = useState("");
+    const [copyReps, setCopyReps] = useState("1");
+    const [copyScale, setCopyScale] = useState("100");
+    const [copyProgress, setCopyProgress] = useState("0");
+    const [copyQuant, setCopyQuant] = useState(0);
+    const [copyQuantMode, setCopyQuantMode] = useState("nearest");
+    const [copyReplace, setCopyReplace] = useState(false);
+    const [undo, setUndo] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [repeatForm, setRepeatForm] = useState(null);
+    const [confirmDel, setConfirmDel] = useState(false);
+    const activityLibrary = useMemo(() => getActivityLibrary(stravaData, intervalsData), [stravaData, intervalsData]);
+    const chartTo = shiftDateKey(chartFrom, chartWeeks * 7 - 1);
+    const occsFor = (from, to) => source === "planned" ? expandPlannedOccurrences(schedule, from, to) : actualOccurrences(activityLibrary, from, to);
+    const races = useMemo(() => getRaces(schedule), [schedule]);
+    const weeks = useMemo(() => {
+      const rows = [];
+      for (let i = 0; i < chartWeeks; i++) {
+        const wk = shiftDateKey(chartFrom, i * 7);
+        const row = { wk, total: 0, count: 0, races: [] };
+        for (const t of ACTIVITY_TYPES) row[t] = 0;
+        rows.push(row);
+      }
+      for (const o of occsFor(chartFrom, chartTo)) {
+        const row = rows[Math.floor(daysBetweenKeys(chartFrom, o.date) / 7)];
+        if (!row) continue;
+        const t = ACTIVITY_TYPES.includes(o.activityType) ? o.activityType : "Other";
+        row[t] += o.durationMin / 60;
+        row.total += o.durationMin / 60;
+        row.count += 1;
+      }
+      for (const r of races) {
+        if (r.raceDate < chartFrom || r.raceDate > chartTo) continue;
+        rows[Math.floor(daysBetweenKeys(chartFrom, r.raceDate) / 7)].races.push(r);
+      }
+      for (const row of rows) {
+        for (const t of ACTIVITY_TYPES) row[t] = Math.round(row[t] * 100) / 100;
+      }
+      return rows;
+    }, [schedule, activityLibrary, source, chartFrom, chartWeeks]);
+    const raceWeeks = useMemo(() => new Set(weeks.filter((w) => w.races.length).map((w) => w.wk)), [weeks]);
+    const typeTotals = useMemo(() => {
+      const out = {};
+      for (const t of ACTIVITY_TYPES) out[t] = weeks.reduce((s, w) => s + w[t], 0);
+      return out;
+    }, [weeks]);
+    const selFromWk = sel ? weekStartKey(sel.from) : null;
+    const selToWk = sel ? weekStartKey(sel.to) : null;
+    const rangeOccs = useMemo(() => sel ? occsFor(sel.from, sel.to) : [], [sel, schedule, activityLibrary, source]);
+    const minD = parseFloat(minDur), maxD = parseFloat(maxDur);
+    const passesFilter = (o) => typeFilter.has(ACTIVITY_TYPES.includes(o.activityType) ? o.activityType : "Other") && zoneFilter.has(o.zone) && dayFilter.has(weekdayOfKey(o.date)) && (isNaN(minD) || o.durationMin >= minD) && (isNaN(maxD) || o.durationMin <= maxD);
+    const selected = rangeOccs.filter((o) => passesFilter(o) && !excluded.has(o.key));
+    const selectedKeys = useMemo(() => new Set(selected.map((o) => o.key)), [selected]);
+    const selectedMin = sumMinutes(selected);
+    const isSingleWeek = !!sel && weekdayOfKey(sel.from) === 0 && daysBetweenKeys(sel.from, sel.to) === 6;
+    const filtersActive = typeFilter.size < ACTIVITY_TYPES.length || zoneFilter.size < 5 || dayFilter.size < 7 || !isNaN(minD) || !isNaN(maxD);
+    function setSelection(next) {
+      setSel(next);
+      setExcluded(/* @__PURE__ */ new Set());
+      setNotice(null);
+    }
+    function selectWeek(wk, extend) {
+      if (extend && sel) {
+        const end = shiftDateKey(wk, 6);
+        setSelection({ from: wk < sel.from ? wk : sel.from, to: end > sel.to ? end : sel.to });
+      } else if (isSingleWeek && sel.from === wk) {
+        setSelection(null);
+      } else {
+        setSelection({ from: wk, to: shiftDateKey(wk, 6) });
+      }
+    }
+    function resetFilters() {
+      setTypeFilter(new Set(ACTIVITY_TYPES));
+      setZoneFilter(/* @__PURE__ */ new Set([1, 2, 3, 4, 5]));
+      setDayFilter(/* @__PURE__ */ new Set([0, 1, 2, 3, 4, 5, 6]));
+      setMinDur("");
+      setMaxDur("");
+      setExcluded(/* @__PURE__ */ new Set());
+    }
+    const toggleIn = (setter, v) => setter((prev) => {
+      const n = new Set(prev);
+      if (n.has(v)) n.delete(v);
+      else n.add(v);
+      return n;
+    });
+    function commit(next, label) {
+      setUndo({ before: schedule, after: next, label });
+      onReplaceSchedule(next);
+      setNotice({ kind: "success", text: label });
+    }
+    const canUndo = !!undo && undo.after === schedule;
+    function doUndo() {
+      if (!canUndo) return;
+      onReplaceSchedule(undo.before);
+      setNotice({ kind: "success", text: `Undid: ${undo.label}` });
+      setUndo(null);
+    }
+    const scaleNum = parseFloat(scalePct);
+    const adjustFn = (d) => quantizeMinutes(Math.round(d * ((isNaN(scaleNum) ? 100 : scaleNum) / 100)), quantStep, quantMode);
+    const adjustAfterMin = sumMinutes(selected, (o) => adjustFn(o.durationMin));
+    const adjustChanged = selected.filter((o) => adjustFn(o.durationMin) !== o.durationMin).length;
+    function applyAdjust() {
+      const { schedule: next, changed } = designerAdjust(schedule, selected, adjustFn);
+      if (!changed) return;
+      const parts = [];
+      if (!isNaN(scaleNum) && scaleNum !== 100) parts.push(`scaled to ${scaleNum}%`);
+      if (quantStep) parts.push(`quantized to ${quantStep} min (${quantMode})`);
+      commit(next, `${changed} session${changed === 1 ? "" : "s"} ${parts.join(", ")}`);
+    }
+    const blockStart = selFromWk;
+    const blockDays = sel ? (daysBetweenKeys(selFromWk, selToWk) / 7 + 1) * 7 : 0;
+    const defaultTarget = sel ? shiftDateKey(blockStart, blockDays) : thisWeek;
+    const effTarget = copyTarget ? weekStartKey(copyTarget) : defaultTarget;
+    const reps = Math.max(1, Math.min(52, parseInt(copyReps) || 1));
+    const targetTo = shiftDateKey(effTarget, reps * blockDays - 1);
+    const copyOverlaps = !!sel && effTarget < shiftDateKey(blockStart, blockDays) && targetTo >= blockStart;
+    const copyPlan = sel ? designerCopyPlan(selected, {
+      offsetDays: daysBetweenKeys(blockStart, effTarget),
+      blockDays,
+      reps,
+      scalePct: isNaN(parseFloat(copyScale)) ? 100 : parseFloat(copyScale),
+      progressPct: isNaN(parseFloat(copyProgress)) ? 0 : parseFloat(copyProgress),
+      quantStep: copyQuant,
+      quantMode: copyQuantMode
+    }) : [];
+    const copyPerRep = Array.from({ length: reps }, (_, r) => sumMinutes(copyPlan.filter((p) => p.rep === r)));
+    const targetExisting = sel ? expandPlannedOccurrences(schedule, effTarget, targetTo) : [];
+    const targetRaces = races.filter((r) => r.raceDate >= effTarget && r.raceDate <= targetTo);
+    function applyCopy() {
+      if (!copyPlan.length || copyOverlaps) return;
+      const next = designerCopy(schedule, copyPlan, effTarget, targetTo, copyReplace);
+      commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} \xD7 ${reps} \u2192 ${fmtWeekKey(effTarget, true)}\u2013${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}`);
+      if (targetTo > chartTo) setChartFrom(weekStartKey(shiftDateKey(targetTo, -(chartWeeks - 1) * 7)));
+    }
+    const delFromPlan = selected.filter((o) => !o.actual && o.source && o.date >= todayKey);
+    function applyDelete() {
+      const next = designerDelete(schedule, selected);
+      commit(next, `Deleted ${selected.length} session${selected.length === 1 ? "" : "s"}`);
+      setConfirmDel(false);
+    }
+    function openRepeat() {
+      const start = sel ? sel.from : todayKey;
+      setRepeatForm({
+        ...emptyScheduleForm(),
+        kind: "recurring",
+        startDate: start,
+        endDate: sel ? sel.to : shiftDateKey(start, 27),
+        ongoing: false,
+        daysOfWeek: []
+      });
+    }
+    function saveRepeat(entry) {
+      const singles = expandRepeatingToSingles(entry);
+      setRepeatForm(null);
+      if (!singles.length) {
+        setNotice({ kind: "warning", text: "No days in that range fall on the picked weekdays \u2014 nothing added." });
+        return;
+      }
+      commit(schedule.concat(singles), `Added ${singles.length} ${entry.activityType} session${singles.length === 1 ? "" : "s"} (${entry.startDate} \u2192 ${entry.endDate})`);
+    }
+    const isActual = source === "actual";
+    const opTabs = [["adjust", "Scale / quantize"], ["copy", "Copy forward"], ["repeat", "Add repeating"], ["delete", "Delete"]];
+    const smallInp = { width: 90, padding: "6px 8px", fontSize: 13 };
+    const needSel = !sel ? "Select a week on the chart (or set a date range) first." : selected.length === 0 ? "Nothing in the selection \u2014 widen the range or relax the filters." : null;
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "repeat(auto-fit, minmax(min(440px, 100%), 1fr))", alignItems: "start" } }, /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22, gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7, marginRight: "auto" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.barChart, size: 16, color: cyan }), " Training designer \xB7 weekly volume"), /* @__PURE__ */ React.createElement("div", { role: "tablist", "aria-label": "Volume source", style: { display: "flex", gap: 4 } }, [["planned", "Planned"], ["actual", "Actual (synced)"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        key: id,
+        role: "tab",
+        "aria-selected": source === id,
+        className: `subtab ${source === id ? "active" : ""}`,
+        onClick: () => {
+          setSource(id);
+          setExcluded(/* @__PURE__ */ new Set());
+          setNotice(null);
+        },
+        style: { padding: "6px 11px", fontSize: 12 }
+      },
+      label
+    ))), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        disabled: !canUndo,
+        onClick: doUndo,
+        title: canUndo ? `Undo: ${undo.label}` : "Nothing to undo",
+        style: { padding: "6px 11px", fontSize: 12, display: "flex", alignItems: "center", gap: 6, opacity: canUndo ? 1 : 0.45, cursor: canUndo ? "pointer" : "default" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.undo, size: 13, color: paper }),
+      " Undo"
+    )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, isActual ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only \u2014 copy them forward to turn them into planned sessions.` : "Hours of planned sessions per week (stored durations, before any race taper). Races are shown with \u{1F3C6} and are never changed here.", " ", "Click a week to select it; shift-click another to select the range between."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setChartFrom(shiftDateKey(chartFrom, -28)),
+        "aria-label": "Earlier weeks",
+        title: "4 weeks earlier",
+        style: { padding: "6px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronLeft, size: 15, color: paper })
+    ), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontFamily: mono } }, fmtWeekKey(chartFrom, true), " \u2013 ", fmtWeekKey(chartTo, true)), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setChartFrom(shiftDateKey(chartFrom, 28)),
+        "aria-label": "Later weeks",
+        title: "4 weeks later",
+        style: { padding: "6px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronRight, size: 15, color: paper })
+    ), /* @__PURE__ */ React.createElement("select", { className: "inp", value: chartWeeks, onChange: (e) => setChartWeeks(parseInt(e.target.value)), style: { width: "auto", padding: "6px 8px", fontSize: 12.5 }, "aria-label": "Weeks shown" }, DESIGNER_WEEK_COUNTS.map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, n, " weeks"))), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setChartFrom(shiftDateKey(thisWeek, -7 * Math.floor(chartWeeks / 2))), style: { padding: "6px 10px", fontSize: 12 } }, "Center on today")), /* @__PURE__ */ React.createElement("div", { style: { width: "100%", height: 280 } }, /* @__PURE__ */ React.createElement(ResponsiveContainer, { width: "100%", height: "100%" }, /* @__PURE__ */ React.createElement(
+      ComposedChart,
+      {
+        data: weeks,
+        margin: { top: 10, right: 8, left: -12, bottom: raceWeeks.size ? 14 : 0 },
+        barCategoryGap: "18%",
+        onClick: (st, e) => {
+          if (st && st.activeLabel) selectWeek(st.activeLabel, !!(e && (e.shiftKey || e.metaKey || e.ctrlKey)));
+        },
+        style: { cursor: "pointer" }
+      },
+      /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }),
+      /* @__PURE__ */ React.createElement(
+        XAxis,
+        {
+          dataKey: "wk",
+          interval: 0,
+          axisLine: { stroke: line },
+          tickLine: false,
+          tick: /* @__PURE__ */ React.createElement(DesignerWeekTick, { step: Math.max(1, Math.ceil(chartWeeks / 10)), raceWeeks, selFromWk, selToWk })
+        }
+      ),
+      /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, unit: "h", allowDecimals: false }),
+      /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(DesignerTooltip, null), cursor: { fill: "rgba(127,127,127,0.12)" } }),
+      thisWeek >= chartFrom && thisWeek <= chartTo && /* @__PURE__ */ React.createElement(ReferenceLine, { x: thisWeek, stroke: cyan, strokeDasharray: "3 3" }),
+      ACTIVITY_TYPES.map((t) => /* @__PURE__ */ React.createElement(Bar, { key: t, dataKey: t, name: t, stackId: "vol", fill: ACTIVITY_COLORS[t], stroke: panel, strokeWidth: 1.5, isAnimationActive: false }, weeks.map((w) => /* @__PURE__ */ React.createElement(Cell, { key: w.wk, fillOpacity: sel && !(w.wk >= selFromWk && w.wk <= selToWk) ? 0.28 : 1 }))))
+    ))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10, alignItems: "center" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11, color: dim, marginRight: 4 } }, "Types (click to include/exclude from the selection):"), ACTIVITY_TYPES.map((t) => /* @__PURE__ */ React.createElement(
+      ChipToggle,
+      {
+        key: t,
+        on: typeFilter.has(t),
+        color: ACTIVITY_COLORS[t],
+        onClick: () => toggleIn(setTypeFilter, t),
+        title: `${typeFilter.has(t) ? "Exclude" : "Include"} ${t} sessions`
+      },
+      /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" } }),
+      t,
+      " ",
+      /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontFamily: mono } }, fmtHours(typeTotals[t] * 60))
+    ))), notice && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, /* @__PURE__ */ React.createElement(Banner, { kind: notice.kind }, notice.text))), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: cyan }), " Selection", sel && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setSelection(null), style: { marginLeft: "auto", padding: "5px 10px", fontSize: 12 } }, "Clear")), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 140px" } }, /* @__PURE__ */ React.createElement(Field, { label: "From" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "date",
+        value: sel ? sel.from : "",
+        onChange: (e) => e.target.value && setSelection({ from: e.target.value, to: sel && sel.to >= e.target.value ? sel.to : shiftDateKey(e.target.value, 6) })
+      }
+    ))), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 140px" } }, /* @__PURE__ */ React.createElement(Field, { label: "To" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "date",
+        value: sel ? sel.to : "",
+        onChange: (e) => e.target.value && setSelection({ from: sel && sel.from <= e.target.value ? sel.from : shiftDateKey(e.target.value, -6), to: e.target.value })
+      }
+    ))), isSingleWeek && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4 } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setSelection({ from: shiftDateKey(sel.from, -7), to: shiftDateKey(sel.to, -7) }),
+        title: "Previous week",
+        "aria-label": "Previous week",
+        style: { padding: "8px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronLeft, size: 15, color: paper })
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setSelection({ from: shiftDateKey(sel.from, 7), to: shiftDateKey(sel.to, 7) }),
+        title: "Next week",
+        "aria-label": "Next week",
+        style: { padding: "8px 10px", display: "flex" }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.chevronRight, size: 15, color: paper })
+    ))), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Zones"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, [1, 2, 3, 4, 5].map((z) => /* @__PURE__ */ React.createElement(ChipToggle, { key: z, on: zoneFilter.has(z), onClick: () => toggleIn(setZoneFilter, z) }, "Z", z))), /* @__PURE__ */ React.createElement("span", { className: "fieldlabel" }, "Weekdays"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 } }, WEEKDAY_LABELS.map((l, n) => /* @__PURE__ */ React.createElement(ChipToggle, { key: n, on: dayFilter.has(n), onClick: () => toggleIn(setDayFilter, n) }, l))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Min duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: minDur, onChange: (e) => setMinDur(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Max duration (min)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", value: maxDur, onChange: (e) => setMaxDur(e.target.value), style: smallInp })), (filtersActive || excluded.size > 0) && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: resetFilters, style: { padding: "7px 10px", fontSize: 12 } }, "Reset filters")), !sel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No selection yet \u2014 click a week on the chart.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("b", null, selected.length), " of ", rangeOccs.length, " session", rangeOccs.length === 1 ? "" : "s", " selected \xB7 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(selectedMin)), /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, " \xB7 ", sel.from, " \u2192 ", sel.to)), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 320, overflowY: "auto", border: `1px solid ${line}`, borderRadius: 5 } }, rangeOccs.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, padding: 10 } }, "No ", isActual ? "synced activities" : "planned sessions", " in this range."), rangeOccs.map((o) => {
+      const ok = passesFilter(o);
+      const on = ok && !excluded.has(o.key);
+      return /* @__PURE__ */ React.createElement("label", { key: o.key, style: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", fontSize: 12, borderBottom: `1px solid ${line}`, cursor: ok ? "pointer" : "default", opacity: ok ? 1 : 0.45 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, disabled: !ok, onChange: () => toggleIn(setExcluded, o.key) }), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, color: dim, minWidth: 92 } }, WEEKDAY_LABELS[weekdayOfKey(o.date)], " ", o.date.slice(5)), /* @__PURE__ */ React.createElement("span", { style: { width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[o.activityType] || dim, display: "inline-block", flexShrink: 0 } }), /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600 } }, o.activityType, " Z", o.zone, " \xB7 ", o.durationMin, "m"), /* @__PURE__ */ React.createElement("span", { style: { color: dim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 } }, o.notes, o.recurring ? " \xB7 recurring" : "", o.source ? ` \xB7 plan: ${o.source}` : "", !ok ? " \xB7 filtered out" : ""));
+    })))), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 22 } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 15, color: cyan }), " Apply to selection"), /* @__PURE__ */ React.createElement("div", { role: "tablist", style: { display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 14 } }, opTabs.map(([id, label]) => /* @__PURE__ */ React.createElement("button", { key: id, role: "tab", "aria-selected": op === id, className: `subtab ${op === id ? "active" : ""}`, onClick: () => setOp(id), style: { padding: "6px 11px", fontSize: 12 } }, label))), op === "adjust" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities are read-only. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to scale or quantize sessions, or use ", /* @__PURE__ */ React.createElement("b", null, "Copy forward"), " to turn these into planned sessions.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Scale durations (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: scalePct, onChange: (e) => setScalePct(e.target.value), style: smallInp })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize to" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantStep, onChange: (e) => setQuantStep(parseInt(e.target.value)), style: { ...smallInp, width: 110 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: quantMode, disabled: !quantStep, onChange: (e) => setQuantMode(e.target.value), style: { ...smallInp, width: 110, opacity: quantStep ? 1 : 0.5 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Scaling runs first, then quantizing. A changed day of a recurring series becomes its own single session; the rest of the series is left alone. Edited plan-imported sessions stop following their plan file, so a re-import won't undo the edit."), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: !adjustChanged, onClick: applyAdjust }, "Apply to ", adjustChanged, " session", adjustChanged === 1 ? "" : "s"), /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12.5, fontFamily: mono } }, fmtHours(selectedMin), " \u2192 ", /* @__PURE__ */ React.createElement("b", null, fmtHours(adjustAfterMin)))))), op === "copy" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", alignItems: "end", marginBottom: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Paste starting week of" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: effTarget, onChange: (e) => setCopyTarget(e.target.value) }))), /* @__PURE__ */ React.createElement(Field, { label: "Times" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "1", max: "52", value: copyReps, onChange: (e) => setCopyReps(e.target.value), style: { ...smallInp, width: 70 } })), /* @__PURE__ */ React.createElement(Field, { label: "Scale (%)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", min: "0", step: "5", value: copyScale, onChange: (e) => setCopyScale(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "+% per repeat" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "number", step: "1", value: copyProgress, onChange: (e) => setCopyProgress(e.target.value), style: { ...smallInp, width: 80 } })), /* @__PURE__ */ React.createElement(Field, { label: "Quantize" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuant, onChange: (e) => setCopyQuant(parseInt(e.target.value)), style: { ...smallInp, width: 95 } }, DESIGNER_QUANT_STEPS.map((q) => /* @__PURE__ */ React.createElement("option", { key: q, value: q }, q ? `${q} min` : "off")))), copyQuant > 0 && /* @__PURE__ */ React.createElement(Field, { label: "Rounding" }, /* @__PURE__ */ React.createElement("select", { className: "inp", value: copyQuantMode, onChange: (e) => setCopyQuantMode(e.target.value), style: { ...smallInp, width: 100 } }, /* @__PURE__ */ React.createElement("option", { value: "nearest" }, "nearest"), /* @__PURE__ */ React.createElement("option", { value: "up" }, "up"), /* @__PURE__ */ React.createElement("option", { value: "down" }, "down")))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: copyReplace, onChange: (e) => setCopyReplace(e.target.checked) }), "Replace planned sessions already in the target weeks (", targetExisting.length, " there now; races are kept)"), needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 10, lineHeight: 1.6 } }, "Block: ", blockDays / 7, " week", blockDays === 7 ? "" : "s", " from ", fmtWeekKey(blockStart, true), " \xB7 weekdays are kept.", " ", "Target: ", fmtWeekKey(effTarget, true), " \u2013 ", fmtWeekKey(targetTo, true), ".", /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, color: paper } }, copyPerRep.map((m, r) => `#${r + 1}: ${fmtHours(m)}`).join(" \xB7 "), " ", /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "(source ", fmtHours(selectedMin), ")")), targetRaces.length > 0 && /* @__PURE__ */ React.createElement("div", null, "\u{1F3C6} ", targetRaces.map((r) => r.notes || r.activityType).join(", "), " falls in the target \u2014 it stays put, and its taper still scales the pasted sessions.")), copyOverlaps && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "The target overlaps the block being copied \u2014 pick a start week after ", fmtWeekKey(shiftDateKey(blockStart, blockDays - 1), true), " (or before the block)."), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", disabled: copyOverlaps || !copyPlan.length, onClick: applyCopy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.copy, size: 13, color: ink }), " Paste ", copyPlan.length, " session", copyPlan.length === 1 ? "" : "s"))), op === "repeat" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Add the same session on chosen weekdays between two dates \u2014 e.g. a Tuesday/Thursday run block. Each day is added as its own single session, so it can be edited, scaled or removed independently later.", sel ? " The dates start out as the current selection." : ""), /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: openRepeat }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 13, color: ink }), " Add repeating sessions\u2026")), op === "delete" && (isActual ? /* @__PURE__ */ React.createElement(Banner, { kind: "info" }, "Synced activities can't be deleted here. Switch the chart to ", /* @__PURE__ */ React.createElement("b", null, "Planned"), " to remove planned sessions.") : needSel ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, needSel) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 12, lineHeight: 1.5 } }, "Removes the ", selected.length, " selected session", selected.length === 1 ? "" : "s", " (", fmtHours(selectedMin), "). Days of a recurring series are skipped, not the whole series. Races are never removed."), delFromPlan.length > 0 && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, delFromPlan.length, " upcoming session", delFromPlan.length === 1 ? " is" : "s are", " from an imported plan and may come back the next time that plan file changes and is re-imported."), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        onClick: () => setConfirmDel(true),
+        style: { padding: "9px 16px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer", border: "none", background: coral, color: ink, display: "inline-flex", alignItems: "center", gap: 6 }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: ink }),
+      " Delete ",
+      selected.length,
+      " session",
+      selected.length === 1 ? "" : "s"
+    )))), isSingleWeek && /* @__PURE__ */ React.createElement("div", { style: { gridColumn: "1 / -1" } }, /* @__PURE__ */ React.createElement(
+      ScheduleTab,
+      {
+        schedule,
+        onAdd,
+        onUpdate,
+        onDelete,
+        stravaData,
+        intervalsData,
+        matchOverrides,
+        onSetMatchOverride,
+        profile,
+        setProfile,
+        weightLog,
+        matchedKcalRates,
+        embedWeekStart: sel.from,
+        highlightKeys: isActual ? null : selectedKeys
+      }
+    )), repeatForm && /* @__PURE__ */ React.createElement(Modal, { title: "Add repeating sessions", onClose: () => setRepeatForm(null), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(
+      ScheduleEntryEditor,
+      {
+        initialForm: repeatForm,
+        isEdit: false,
+        activityLibrary,
+        allowedKinds: ["recurring"],
+        requireEndDate: true,
+        saveLabel: "Add sessions",
+        onSave: saveRepeat,
+        onCancel: () => setRepeatForm(null),
+        onDelete: null
+      }
+    )), confirmDel && /* @__PURE__ */ React.createElement(Modal, { title: "Delete selected sessions?", onClose: () => setConfirmDel(false), icon: ICONS.trash, iconColor: coral, maxWidth: 460 }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 13, lineHeight: 1.5 } }, selected.length, " session", selected.length === 1 ? "" : "s", " (", fmtHours(selectedMin), ") between ", sel.from, " and ", sel.to, ". You can undo this from the Undo button until the schedule changes again."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, marginTop: 18 } }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        onClick: applyDelete,
+        style: { padding: "9px 16px", borderRadius: 4, fontWeight: 700, fontSize: 13, cursor: "pointer", border: "none", background: coral, color: ink }
+      },
+      "Delete"
+    ), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setConfirmDel(false) }, "Cancel"))));
   }
   function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup }) {
     const connected = sources.filter((s) => s.connected);

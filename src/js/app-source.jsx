@@ -481,9 +481,13 @@ function getRaces(schedule) {
 // deleted as a block. Races are never occurrences: nothing below reads,
 // moves, copies or deletes a `kind: "race"` entry.
 function weekdayOfKey(key) { return new Date(`${key}T12:00:00Z`).getUTCDay(); }
-// Sunday that starts the (Sun–Sat) week containing key — the same weeks the
-// Schedule calendar uses.
-function weekStartKey(key) { return shiftDateKey(key, -weekdayOfKey(key)); }
+// First day of the week containing key. weekStart: 0 = Sunday (default), 1 =
+// Monday — the per-athlete `profile.weekStart` setting, shared by the
+// Schedule calendar and the Training designer (see getWeekStart).
+function weekStartKey(key, weekStart = 0) { return shiftDateKey(key, -((weekdayOfKey(key) - weekStart + 7) % 7)); }
+function getWeekStart(profile) { return profile && profile.weekStart === 1 ? 1 : 0; }
+// Weekday numbers (0 = Sun) in display order for the chosen week start.
+function weekdayOrder(weekStart) { return [0, 1, 2, 3, 4, 5, 6].map((i) => (i + weekStart) % 7); }
 let scheduleIdSeq = 0;
 function newScheduleId() { scheduleIdSeq = (scheduleIdSeq + 1) % 1e6; return `${Date.now()}-${scheduleIdSeq}-${Math.random().toString(36).slice(2, 8)}`; }
 function plannedOccurrence(s, date) {
@@ -594,19 +598,32 @@ function designerAdjust(schedule, occs, fn) {
   });
   return { schedule: out.concat(added), changed: singles.size + added.length };
 }
-// Pastes occs `reps` times, the first copy shifted by offsetDays and each
-// later one blockDays after the previous. Durations are multiplied by
-// scale × (1 + progress)^rep, then quantized. With replace, planned sessions
-// already in the target dates are removed first (races never are).
-function designerCopyPlan(occs, { offsetDays, blockDays, reps, scalePct, progressPct, quantStep, quantMode }) {
+// Pastes occs `reps` times. placeOf(occ) gives a session's day offset from
+// targetStart in the first copy (the selected weeks laid back to back, each
+// session on its own weekday); each later copy lands blockDays after the
+// previous. Durations are multiplied by scale × (1 + progress)^rep, then
+// quantized. With replace, planned sessions already in the target dates are
+// removed first (races never are).
+function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode }) {
   const out = [];
   for (let r = 0; r < reps; r++) {
     const factor = (scalePct / 100) * Math.pow(1 + progressPct / 100, r);
     for (const o of occs) {
       const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
       if (dur <= 0) continue;
-      out.push({ occ: o, date: shiftDateKey(o.date, offsetDays + r * blockDays), durationMin: dur, rep: r });
+      out.push({ occ: o, date: shiftDateKey(targetStart, placeOf(o) + r * blockDays), durationMin: dur, rep: r });
     }
+  }
+  return out;
+}
+// Sorted week-start keys -> [{ from, to }] ranges, merging adjacent weeks.
+function weeksToRanges(weekKeys) {
+  const sorted = Array.from(new Set(weekKeys)).sort();
+  const out = [];
+  for (const wk of sorted) {
+    const last = out[out.length - 1];
+    if (last && shiftDateKey(last.to, 1) === wk) last.to = shiftDateKey(wk, 6);
+    else out.push({ from: wk, to: shiftDateKey(wk, 6) });
   }
   return out;
 }
@@ -4083,7 +4100,7 @@ function scheduleEntryLabel(s) {
 // allowedKinds={["recurring"]} and requireEndDate (a bounded range, expanded
 // into single sessions). Editing an existing recurring entry still works here.
 function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onCancel, onDelete,
-  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null }) {
+  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0 }) {
   const [form, setForm] = useState(initialForm);
   const [error, setError] = useState(null);
   function applySourceActivity(key) {
@@ -4236,7 +4253,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
             <div style={{ marginTop: 14 }}>
               <span className="fieldlabel">Days of week</span>
               <div style={{ display: "flex", gap: 4 }}>
-                {WEEKDAY_LABELS.map((label, n) => (
+                {weekdayOrder(weekStart).map((n) => [WEEKDAY_LABELS[n], n]).map(([label, n]) => (
                   <button key={n} type="button" onClick={() => toggleDay(n)}
                     style={form.daysOfWeek.includes(n)
                       ? { flex: 1, padding: "8px 4px", borderRadius: 4, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: amber, color: ink }
@@ -4303,7 +4320,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
 function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
   matchOverrides, onSetMatchOverride,
   profile, setProfile, weightLog, matchedKcalRates,
-  // Training designer embedding: show just this one week (a Sunday key) in
+  // Training designer embedding: show just this one week (the first day of a week, per profile.weekStart) in
   // Week view, without the view switcher / week navigation / list button,
   // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
   embedWeekStart = null, highlightKeys = null }) {
@@ -4311,7 +4328,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   const [confirmDelete, setConfirmDelete] = useState(null); // null | { planned, dateKey }
   const [listView, setListView] = useState(null); // null | "races" | "single" | "recurring"
   const [editingMatchDay, setEditingMatchDay] = useState(null); // date key, or null
-  // Calendar view: "month" (default; 4-week grid from this Sunday) or "week"
+  // Calendar view: "month" (default; 4-week grid from the start of this week) or "week"
   // (one week as a vertical list, navigable by weekOffset from this week).
   // The view is a per-browser preference, like panel open state.
   const [calView, setCalViewState] = useState(() => {
@@ -4364,14 +4381,15 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     onUpdate(id, { ...rest, skipDates: Array.from(new Set([...(entry.skipDates || []), dateKey])).sort() });
   }
 
-  // Full weeks starting from the most recent Sunday (3 by default, 4 in month
+  // Full weeks starting from the start of this week (Sunday or Monday, profile.weekStart) (3 by default, 4 in month
   // view), so the schedule's actual effect (including any taper/carb-loading a
   // race triggers) is visible as a calendar before it shows up on the
-  // dashboard. Week view shows one Sunday-to-Saturday week, weekOffset weeks
+  // dashboard. Week view shows one Sun–Sat (or Mon–Sun) week, weekOffset weeks
   // from this one.
   const embedded = !!embedWeekStart;
+  const ws = getWeekStart(profile);
   const calendarStart = embedded ? new Date(embedWeekStart + "T00:00:00")
-    : daysAgo(new Date().getDay() - (calView === "week" ? weekOffset * 7 : 0));
+    : daysAgo((new Date().getDay() - ws + 7) % 7 - (calView === "week" ? weekOffset * 7 : 0));
   const calendarLength = embedded || calView === "week" ? 7 : 28;
   const calendarDays = [];
   for (let i = 0; i < calendarLength; i++) {
@@ -4421,6 +4439,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             <Icon path={ICONS.calendar} size={16} color={cyan} />
             {embedded ? `Week of ${calendarDays[0].date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" })}` : "Calendar"}
           </div>
+          {!embedded && <WeekStartToggle weekStart={ws} setProfile={setProfile} />}
           {!embedded && <div role="tablist" aria-label="Calendar view" style={{ display: "flex", gap: 4 }}>
             {[["month", "Month"], ["week", "Week"]].map(([id, label]) => (
               <button key={id} role="tab" aria-selected={calView === id} className={`subtab ${calView === id ? "active" : ""}`}
@@ -4486,7 +4505,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           style={isWeekView
             ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gridAutoRows: "1fr", gap: 6 }
             : { display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 6 }}>
-          {!isWeekView && WEEKDAY_LABELS.map((label) => (
+          {!isWeekView && weekdayOrder(ws).map((n) => WEEKDAY_LABELS[n]).map((label) => (
             <div key={label} style={{ fontSize: 11, color: dim, textAlign: "center", paddingBottom: 2 }}>{label}</div>
           ))}
           {calendarDays.map((day) => {
@@ -4801,7 +4820,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
       {editor && (
         <Modal title={editor.id ? "Edit schedule entry" : "Add to schedule"} onClose={() => setEditor(null)}
           icon={editor.form.kind === "race" ? ICONS.trophy : ICONS.calendar} maxWidth={720}>
-          <ScheduleEntryEditor initialForm={editor.form} isEdit={!!editor.id} activityLibrary={activityLibrary}
+          <ScheduleEntryEditor initialForm={editor.form} isEdit={!!editor.id} activityLibrary={activityLibrary} weekStart={ws}
             onSave={saveEditor} onCancel={() => setEditor(null)}
             onDelete={editor.id ? () => { setConfirmDelete({ planned: { id: editor.id }, dateKey: editor.dateKey }); setEditor(null); } : null} />
         </Modal>
@@ -4915,16 +4934,16 @@ function DesignerTooltip({ active, payload, label }) {
           <Icon path={ICONS.trophy} size={11} color={gold} /> {r.notes || r.activityType} · {r.raceDate}
         </div>
       ))}
-      <div style={{ color: dim, marginTop: 6, fontSize: 10.5 }}>click to select · shift-click to extend</div>
+      <div style={{ color: dim, marginTop: 6, fontSize: 10.5 }}>click to select · shift-click: range · ctrl/⌘-click: add/drop week</div>
     </div>
   );
 }
 
 // Every week gets a tick (so a race week's 🏆 always shows); the date text is
 // thinned to every `step`th week.
-function DesignerWeekTick({ x, y, payload, index, step, raceWeeks, selFromWk, selToWk }) {
+function DesignerWeekTick({ x, y, payload, index, step, raceWeeks, selWeekSet }) {
   const wk = payload.value;
-  const inSel = selFromWk && wk >= selFromWk && wk <= selToWk;
+  const inSel = selWeekSet.has(wk);
   const showDate = index % step === 0;
   return (
     <g transform={`translate(${x},${y})`}>
@@ -4945,14 +4964,35 @@ function ChipToggle({ on, onClick, children, color, title }) {
   );
 }
 
+// Sun/Mon week start, stored on the profile (synced across devices) and
+// shared by the Schedule calendar and the Training designer.
+function WeekStartToggle({ weekStart, setProfile }) {
+  return (
+    <div role="radiogroup" aria-label="Week starts on" title="Week starts on" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      <span style={{ fontSize: 11, color: dim, marginRight: 2 }}>Week starts</span>
+      {[[0, "Sun"], [1, "Mon"]].map(([v, label]) => (
+        <button key={v} role="radio" aria-checked={weekStart === v} className={`subtab ${weekStart === v ? "active" : ""}`}
+          onClick={() => setProfile((p) => ({ ...p, weekStart: v }))} style={{ padding: "6px 9px", fontSize: 12 }}>{label}</button>
+      ))}
+    </div>
+  );
+}
+
 function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
   matchOverrides, onSetMatchOverride, profile, setProfile, weightLog, matchedKcalRates }) {
   const todayKey = toLocalISODate(new Date());
-  const thisWeek = weekStartKey(todayKey);
+  const ws = getWeekStart(profile);
+  const thisWeek = weekStartKey(todayKey, ws);
   const [source, setSource] = useState("planned"); // "planned" | "actual"
   const [chartWeeks, setChartWeeks] = useState(16);
-  const [chartFrom, setChartFrom] = useState(() => shiftDateKey(thisWeek, -7 * 8));
-  const [sel, setSel] = useState(null); // null | { from, to } — inclusive date keys
+  // Any date in the first charted week; snapped to the week start below so
+  // flipping Sun/Mon weeks re-aligns the chart instead of resetting it.
+  const [chartAnchor, setChartFrom] = useState(() => shiftDateKey(todayKey, -7 * 8));
+  const chartFrom = weekStartKey(chartAnchor, ws);
+  // null | { ranges: [{ from, to }] } — sorted, non-overlapping inclusive
+  // date ranges. Usually one range; ctrl/⌘-clicking weeks on the chart can
+  // make several (e.g. two good weeks of actual training a month apart).
+  const [sel, setSel] = useState(null);
   const [typeFilter, setTypeFilter] = useState(() => new Set(ACTIVITY_TYPES));
   const [zoneFilter, setZoneFilter] = useState(() => new Set([1, 2, 3, 4, 5]));
   const [dayFilter, setDayFilter] = useState(() => new Set([0, 1, 2, 3, 4, 5, 6]));
@@ -4974,6 +5014,9 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const [notice, setNotice] = useState(null);
   const [repeatForm, setRepeatForm] = useState(null);
   const [confirmDel, setConfirmDel] = useState(false);
+  // A selection made of Sun–Sat weeks means something else once weeks
+  // start on Monday — drop it rather than silently shifting it a day.
+  useEffect(() => { setSel(null); setExcluded(new Set()); }, [ws]);
 
   const activityLibrary = useMemo(() => getActivityLibrary(stravaData, intervalsData), [stravaData, intervalsData]);
   const chartTo = shiftDateKey(chartFrom, chartWeeks * 7 - 1);
@@ -5013,9 +5056,20 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   }, [weeks]);
 
   // ----- selection -----
-  const selFromWk = sel ? weekStartKey(sel.from) : null;
-  const selToWk = sel ? weekStartKey(sel.to) : null;
-  const rangeOccs = useMemo(() => (sel ? occsFor(sel.from, sel.to) : []), [sel, schedule, activityLibrary, source]);
+  const ranges = sel ? sel.ranges : [];
+  const selFrom = sel ? ranges[0].from : null;
+  const selTo = sel ? ranges[ranges.length - 1].to : null;
+  // Every week the selection touches, in order — the block a copy pastes.
+  const selWeeks = useMemo(() => {
+    const out = [];
+    for (const r of ranges) {
+      for (let wk = weekStartKey(r.from, ws); wk <= r.to; wk = shiftDateKey(wk, 7)) if (out[out.length - 1] !== wk) out.push(wk);
+    }
+    return out;
+  }, [sel, ws]);
+  const selWeekSet = useMemo(() => new Set(selWeeks), [selWeeks]);
+  const isMultiRange = ranges.length > 1;
+  const rangeOccs = useMemo(() => ranges.flatMap((r) => occsFor(r.from, r.to)), [sel, schedule, activityLibrary, source]);
   const minD = parseFloat(minDur), maxD = parseFloat(maxDur);
   const passesFilter = (o) => typeFilter.has(ACTIVITY_TYPES.includes(o.activityType) ? o.activityType : "Other")
     && zoneFilter.has(o.zone) && dayFilter.has(weekdayOfKey(o.date))
@@ -5023,24 +5077,36 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const selected = rangeOccs.filter((o) => passesFilter(o) && !excluded.has(o.key));
   const selectedKeys = useMemo(() => new Set(selected.map((o) => o.key)), [selected]);
   const selectedMin = sumMinutes(selected);
-  const isSingleWeek = !!sel && weekdayOfKey(sel.from) === 0 && daysBetweenKeys(sel.from, sel.to) === 6;
+  const isSingleWeek = !!sel && !isMultiRange && weekStartKey(selFrom, ws) === selFrom && daysBetweenKeys(selFrom, selTo) === 6;
   const filtersActive = typeFilter.size < ACTIVITY_TYPES.length || zoneFilter.size < 5 || dayFilter.size < 7
     || !isNaN(minD) || !isNaN(maxD);
 
   function setSelection(next) { setSel(next); setExcluded(new Set()); setNotice(null); }
-  function selectWeek(wk, extend) {
-    if (extend && sel) {
-      const end = shiftDateKey(wk, 6);
-      setSelection({ from: wk < sel.from ? wk : sel.from, to: end > sel.to ? end : sel.to });
-    } else if (isSingleWeek && sel.from === wk) {
+  const setRange = (from, to) => setSelection({ ranges: [{ from, to }] });
+  // Plain click: just this week (again: clear). Shift: one range spanning
+  // the selection and this week. Ctrl/⌘: add or drop this week on its own.
+  function selectWeek(wk, mode) {
+    const end = shiftDateKey(wk, 6);
+    if (mode === "toggle" && sel) {
+      const next = selWeekSet.has(wk) ? selWeeks.filter((w) => w !== wk) : [...selWeeks, wk];
+      setSelection(next.length ? { ranges: weeksToRanges(next) } : null);
+    } else if (mode === "extend" && sel) {
+      setRange(wk < selFrom ? wk : selFrom, end > selTo ? end : selTo);
+    } else if (isSingleWeek && selFrom === wk) {
       setSelection(null);
     } else {
-      setSelection({ from: wk, to: shiftDateKey(wk, 6) });
+      setRange(wk, end);
     }
   }
   function resetFilters() {
     setTypeFilter(new Set(ACTIVITY_TYPES)); setZoneFilter(new Set([1, 2, 3, 4, 5]));
     setDayFilter(new Set([0, 1, 2, 3, 4, 5, 6])); setMinDur(""); setMaxDur(""); setExcluded(new Set());
+  }
+  function changeSource(id) {
+    setSource(id); setExcluded(new Set()); setNotice(null);
+    // Actual training pasted into the future normally *replaces* the plan
+    // there, and copying is the only thing actual sessions can do.
+    if (id === "actual") { setCopyReplace(true); setOp("copy"); }
   }
   const toggleIn = (setter, v) => setter((prev) => { const n = new Set(prev); if (n.has(v)) n.delete(v); else n.add(v); return n; });
 
@@ -5075,15 +5141,25 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   }
 
   // ----- copy -----
-  const blockStart = selFromWk;
-  const blockDays = sel ? (daysBetweenKeys(selFromWk, selToWk) / 7 + 1) * 7 : 0;
-  const defaultTarget = sel ? shiftDateKey(blockStart, blockDays) : thisWeek;
-  const effTarget = copyTarget ? weekStartKey(copyTarget) : defaultTarget;
+  // The selected weeks are pasted back to back (gaps between them closed up),
+  // by default from the week after the last one — or next week, whichever is
+  // later, so a block of past actual training lands in the future.
+  const blockDays = selWeeks.length * 7;
+  const lastSelWeek = selWeeks[selWeeks.length - 1];
+  const nextWeek = shiftDateKey(thisWeek, 7);
+  const afterBlock = sel ? shiftDateKey(lastSelWeek, 7) : nextWeek;
+  const defaultTarget = afterBlock > nextWeek ? afterBlock : nextWeek;
+  const effTarget = copyTarget ? weekStartKey(copyTarget, ws) : defaultTarget;
   const reps = Math.max(1, Math.min(52, parseInt(copyReps) || 1));
   const targetTo = shiftDateKey(effTarget, reps * blockDays - 1);
-  const copyOverlaps = !!sel && effTarget < shiftDateKey(blockStart, blockDays) && targetTo >= blockStart;
+  const copyOverlaps = !!sel && selWeeks.some((wk) => wk >= effTarget && wk <= targetTo);
+  const weekIndex = new Map(selWeeks.map((wk, i) => [wk, i]));
+  const placeOf = (o) => {
+    const wk = weekStartKey(o.date, ws);
+    return weekIndex.get(wk) * 7 + daysBetweenKeys(wk, o.date);
+  };
   const copyPlan = sel ? designerCopyPlan(selected, {
-    offsetDays: daysBetweenKeys(blockStart, effTarget), blockDays, reps,
+    targetStart: effTarget, placeOf, blockDays, reps,
     scalePct: isNaN(parseFloat(copyScale)) ? 100 : parseFloat(copyScale),
     progressPct: isNaN(parseFloat(copyProgress)) ? 0 : parseFloat(copyProgress),
     quantStep: copyQuant, quantMode: copyQuantMode,
@@ -5094,9 +5170,9 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   function applyCopy() {
     if (!copyPlan.length || copyOverlaps) return;
     const next = designerCopy(schedule, copyPlan, effTarget, targetTo, copyReplace);
-    commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} × ${reps} → ${fmtWeekKey(effTarget, true)}–${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}`);
+    commit(next, `Copied ${selected.length} session${selected.length === 1 ? "" : "s"} × ${reps} → ${fmtWeekKey(effTarget, true)}–${fmtWeekKey(targetTo, true)}${copyReplace && targetExisting.length ? ` (replaced ${targetExisting.length})` : ""}${isActual ? " — switch the chart to Planned to see them" : ""}`);
     // Bring the pasted weeks into view.
-    if (targetTo > chartTo) setChartFrom(weekStartKey(shiftDateKey(targetTo, -(chartWeeks - 1) * 7)));
+    if (targetTo > chartTo) setChartFrom(shiftDateKey(targetTo, -(chartWeeks - 1) * 7));
   }
 
   // ----- delete -----
@@ -5109,9 +5185,9 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
 
   // ----- add repeating -----
   function openRepeat() {
-    const start = sel ? sel.from : todayKey;
+    const start = sel ? selFrom : todayKey;
     setRepeatForm({ ...emptyScheduleForm(), kind: "recurring", startDate: start,
-      endDate: sel ? sel.to : shiftDateKey(start, 27), ongoing: false, daysOfWeek: [] });
+      endDate: sel ? selTo : shiftDateKey(start, 27), ongoing: false, daysOfWeek: [] });
   }
   function saveRepeat(entry) {
     const singles = expandRepeatingToSingles(entry);
@@ -5136,9 +5212,10 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
           <div role="tablist" aria-label="Volume source" style={{ display: "flex", gap: 4 }}>
             {[["planned", "Planned"], ["actual", "Actual (synced)"]].map(([id, label]) => (
               <button key={id} role="tab" aria-selected={source === id} className={`subtab ${source === id ? "active" : ""}`}
-                onClick={() => { setSource(id); setExcluded(new Set()); setNotice(null); }} style={{ padding: "6px 11px", fontSize: 12 }}>{label}</button>
+                onClick={() => changeSource(id)} style={{ padding: "6px 11px", fontSize: 12 }}>{label}</button>
             ))}
           </div>
+          <WeekStartToggle weekStart={ws} setProfile={setProfile} />
           <button className="btn-ghost" disabled={!canUndo} onClick={doUndo} title={canUndo ? `Undo: ${undo.label}` : "Nothing to undo"}
             style={{ padding: "6px 11px", fontSize: 12, display: "flex", alignItems: "center", gap: 6, opacity: canUndo ? 1 : 0.45, cursor: canUndo ? "pointer" : "default" }}>
             <Icon path={ICONS.undo} size={13} color={paper} /> Undo
@@ -5146,9 +5223,9 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         </div>
         <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
           {isActual
-            ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only — copy them forward to turn them into planned sessions.`
+            ? `Hours from synced Strava / intervals.icu activities (last ${ACTIVITY_LIBRARY_DAYS} days of what's been pulled). Read-only — pick one or more weeks and use Copy forward to create (or replace) planned sessions in the future.`
             : "Hours of planned sessions per week (stored durations, before any race taper). Races are shown with 🏆 and are never changed here."}
-          {" "}Click a week to select it; shift-click another to select the range between.
+          {" "}Click a week to select it; shift-click another to select the range between; ctrl/⌘-click to add or drop single weeks.
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
           <button className="btn-ghost" onClick={() => setChartFrom(shiftDateKey(chartFrom, -28))} aria-label="Earlier weeks" title="4 weeks earlier"
@@ -5164,18 +5241,18 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         <div style={{ width: "100%", height: 280 }}>
           <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={weeks} margin={{ top: 10, right: 8, left: -12, bottom: raceWeeks.size ? 14 : 0 }} barCategoryGap="18%"
-              onClick={(st, e) => { if (st && st.activeLabel) selectWeek(st.activeLabel, !!(e && (e.shiftKey || e.metaKey || e.ctrlKey))); }}
+              onClick={(st, e) => { if (st && st.activeLabel) selectWeek(st.activeLabel, e && (e.ctrlKey || e.metaKey) ? "toggle" : e && e.shiftKey ? "extend" : "set"); }}
               style={{ cursor: "pointer" }}>
               <CartesianGrid stroke={line} vertical={false} />
               <XAxis dataKey="wk" interval={0} axisLine={{ stroke: line }} tickLine={false}
-                tick={<DesignerWeekTick step={Math.max(1, Math.ceil(chartWeeks / 10))} raceWeeks={raceWeeks} selFromWk={selFromWk} selToWk={selToWk} />} />
+                tick={<DesignerWeekTick step={Math.max(1, Math.ceil(chartWeeks / 10))} raceWeeks={raceWeeks} selWeekSet={selWeekSet} />} />
               <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} unit="h" allowDecimals={false} />
               <Tooltip content={<DesignerTooltip />} cursor={{ fill: "rgba(127,127,127,0.12)" }} />
               {thisWeek >= chartFrom && thisWeek <= chartTo && <ReferenceLine x={thisWeek} stroke={cyan} strokeDasharray="3 3" />}
               {ACTIVITY_TYPES.map((t) => (
                 <Bar key={t} dataKey={t} name={t} stackId="vol" fill={ACTIVITY_COLORS[t]} stroke={panel} strokeWidth={1.5} isAnimationActive={false}>
                   {weeks.map((w) => (
-                    <Cell key={w.wk} fillOpacity={sel && !(w.wk >= selFromWk && w.wk <= selToWk) ? 0.28 : 1} />
+                    <Cell key={w.wk} fillOpacity={sel && !selWeekSet.has(w.wk) ? 0.28 : 1} />
                   ))}
                 </Bar>
               ))}
@@ -5204,21 +5281,21 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", marginBottom: 12 }}>
           <div style={{ flex: "1 1 140px" }}>
             <Field label="From">
-              <input className="inp" type="date" value={sel ? sel.from : ""}
-                onChange={(e) => e.target.value && setSelection({ from: e.target.value, to: sel && sel.to >= e.target.value ? sel.to : shiftDateKey(e.target.value, 6) })} />
+              <input className="inp" type="date" value={sel ? selFrom : ""}
+                onChange={(e) => e.target.value && setRange(e.target.value, sel && selTo >= e.target.value ? selTo : shiftDateKey(e.target.value, 6))} />
             </Field>
           </div>
           <div style={{ flex: "1 1 140px" }}>
             <Field label="To">
-              <input className="inp" type="date" value={sel ? sel.to : ""}
-                onChange={(e) => e.target.value && setSelection({ from: sel && sel.from <= e.target.value ? sel.from : shiftDateKey(e.target.value, -6), to: e.target.value })} />
+              <input className="inp" type="date" value={sel ? selTo : ""}
+                onChange={(e) => e.target.value && setRange(sel && selFrom <= e.target.value ? selFrom : shiftDateKey(e.target.value, -6), e.target.value)} />
             </Field>
           </div>
           {isSingleWeek && (
             <div style={{ display: "flex", gap: 4 }}>
-              <button className="btn-ghost" onClick={() => setSelection({ from: shiftDateKey(sel.from, -7), to: shiftDateKey(sel.to, -7) })} title="Previous week" aria-label="Previous week"
+              <button className="btn-ghost" onClick={() => setRange(shiftDateKey(selFrom, -7), shiftDateKey(selTo, -7))} title="Previous week" aria-label="Previous week"
                 style={{ padding: "8px 10px", display: "flex" }}><Icon path={ICONS.chevronLeft} size={15} color={paper} /></button>
-              <button className="btn-ghost" onClick={() => setSelection({ from: shiftDateKey(sel.from, 7), to: shiftDateKey(sel.to, 7) })} title="Next week" aria-label="Next week"
+              <button className="btn-ghost" onClick={() => setRange(shiftDateKey(selFrom, 7), shiftDateKey(selTo, 7))} title="Next week" aria-label="Next week"
                 style={{ padding: "8px 10px", display: "flex" }}><Icon path={ICONS.chevronRight} size={15} color={paper} /></button>
             </div>
           )}
@@ -5232,8 +5309,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
         </div>
         <span className="fieldlabel">Weekdays</span>
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 10 }}>
-          {WEEKDAY_LABELS.map((l, n) => (
-            <ChipToggle key={n} on={dayFilter.has(n)} onClick={() => toggleIn(setDayFilter, n)}>{l}</ChipToggle>
+          {weekdayOrder(ws).map((n) => (
+            <ChipToggle key={n} on={dayFilter.has(n)} onClick={() => toggleIn(setDayFilter, n)}>{WEEKDAY_LABELS[n]}</ChipToggle>
           ))}
         </div>
         <div style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", marginBottom: 12 }}>
@@ -5248,7 +5325,9 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
           <>
             <div style={{ fontSize: 12.5, marginBottom: 8 }}>
               <b>{selected.length}</b> of {rangeOccs.length} session{rangeOccs.length === 1 ? "" : "s"} selected · <b>{fmtHours(selectedMin)}</b>
-              <span style={{ color: dim }}> · {sel.from} → {sel.to}</span>
+              <span style={{ color: dim }}> · {isMultiRange
+                ? `${selWeeks.length} weeks: ${ranges.map((r) => `${r.from} → ${r.to}`).join(", ")}`
+                : `${selFrom} → ${selTo}`}</span>
             </div>
             <div style={{ maxHeight: 320, overflowY: "auto", border: `1px solid ${line}`, borderRadius: 5 }}>
               {rangeOccs.length === 0 && <div style={{ fontSize: 12, color: dim, padding: 10 }}>No {isActual ? "synced activities" : "planned sessions"} in this range.</div>}
@@ -5343,14 +5422,14 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             {needSel ? <div style={{ fontSize: 12.5, color: dim }}>{needSel}</div> : (
               <>
                 <div style={{ fontSize: 12, color: dim, marginBottom: 10, lineHeight: 1.6 }}>
-                  Block: {blockDays / 7} week{blockDays === 7 ? "" : "s"} from {fmtWeekKey(blockStart, true)} · weekdays are kept.
+                  Block: {selWeeks.length} week{selWeeks.length === 1 ? "" : "s"} ({selWeeks.map((wk) => fmtWeekKey(wk)).join(", ")}){isMultiRange ? ", pasted back to back" : ""} · weekdays are kept.
                   {" "}Target: {fmtWeekKey(effTarget, true)} – {fmtWeekKey(targetTo, true)}.
                   <div style={{ fontFamily: mono, color: paper }}>
                     {copyPerRep.map((m, r) => `#${r + 1}: ${fmtHours(m)}`).join(" · ")} <span style={{ color: dim }}>(source {fmtHours(selectedMin)})</span>
                   </div>
                   {targetRaces.length > 0 && <div>🏆 {targetRaces.map((r) => r.notes || r.activityType).join(", ")} falls in the target — it stays put, and its taper still scales the pasted sessions.</div>}
                 </div>
-                {copyOverlaps && <Banner kind="warning">The target overlaps the block being copied — pick a start week after {fmtWeekKey(shiftDateKey(blockStart, blockDays - 1), true)} (or before the block).</Banner>}
+                {copyOverlaps && <Banner kind="warning">The target weeks overlap the weeks being copied — pick a start week after {fmtWeekKey(lastSelWeek, true)} (or far enough before them).</Banner>}
                 <button className="btn-primary" disabled={copyOverlaps || !copyPlan.length} onClick={applyCopy}>
                   <Icon path={ICONS.copy} size={13} color={ink} /> Paste {copyPlan.length} session{copyPlan.length === 1 ? "" : "s"}
                 </button>
@@ -5396,14 +5475,14 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             stravaData={stravaData} intervalsData={intervalsData} matchOverrides={matchOverrides}
             onSetMatchOverride={onSetMatchOverride} profile={profile} setProfile={setProfile}
             weightLog={weightLog} matchedKcalRates={matchedKcalRates}
-            embedWeekStart={sel.from} highlightKeys={isActual ? null : selectedKeys} />
+            embedWeekStart={selFrom} highlightKeys={isActual ? null : selectedKeys} />
         </div>
       )}
 
       {repeatForm && (
         <Modal title="Add repeating sessions" onClose={() => setRepeatForm(null)} icon={ICONS.calendar} maxWidth={720}>
           <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary}
-            allowedKinds={["recurring"]} requireEndDate saveLabel="Add sessions"
+            allowedKinds={["recurring"]} requireEndDate saveLabel="Add sessions" weekStart={ws}
             onSave={saveRepeat} onCancel={() => setRepeatForm(null)} onDelete={null} />
         </Modal>
       )}
@@ -5411,7 +5490,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
       {confirmDel && (
         <Modal title="Delete selected sessions?" onClose={() => setConfirmDel(false)} icon={ICONS.trash} iconColor={coral} maxWidth={460}>
           <div style={{ fontSize: 13, lineHeight: 1.5 }}>
-            {selected.length} session{selected.length === 1 ? "" : "s"} ({fmtHours(selectedMin)}) between {sel.from} and {sel.to}. You can undo this from the Undo button until the schedule changes again.
+            {selected.length} session{selected.length === 1 ? "" : "s"} ({fmtHours(selectedMin)}) between {selFrom} and {selTo}. You can undo this from the Undo button until the schedule changes again.
           </div>
           <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
             <button onClick={applyDelete}

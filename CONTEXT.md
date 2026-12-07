@@ -179,10 +179,12 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
 - Designer (`TrainingDesignerTab`): bulk editing of planned sessions. A stacked bar chart of weekly volume
   (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations before taper) over 8–52 weeks,
   source switchable between Planned and Actual (synced activities, read-only, from `getActivityLibrary`).
-  Click a week to select it, shift/ctrl/⌘-click to extend to a range (or type From/To dates); refine by type
+  Click a week to select it, shift-click to extend to a range, ctrl/⌘-click to add/drop single weeks (the
+  selection is a list of date ranges, `sel.ranges`), or type From/To dates; refine by type
   (legend chips), zone, weekday, min/max duration and per-session checkboxes. Operations: scale + quantize
-  durations, copy the block forward (N times, scale %, +% per repeat, quantize, optionally replacing planned
-  sessions in the target weeks; weekdays kept), add repeating sessions between two dates (expanded into single
+  durations, copy the block forward (selected weeks pasted back to back, gaps closed; default start is the week
+  after the block or next week, whichever is later; N times, scale %, +% per repeat, quantize, optionally
+  replacing planned sessions in the target weeks — on by default when copying Actual; weekdays kept), add repeating sessions between two dates (expanded into single
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
   `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust`, `designerDelete`,
@@ -190,6 +192,9 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
   an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
   importer then skips that date via `covered_by_existing`.
+- Week start: `profile.weekStart` (0 = Sunday, default; 1 = Monday), toggled in the Schedule calendar header
+  and the Designer header (`WeekStartToggle`). `weekStartKey(key, ws)` / `weekdayOrder(ws)`; drives the month
+  grid, Week view, designer weeks and the weekday button order. Changing it clears the designer selection.
 - Pop-outs (`Modal`) are capped at the viewport height: title and sub-tabs (`toolbar` prop) stay fixed and
   only the body scrolls (table headers are sticky inside it).
   Deleting one occurrence of a recurring session ("Skip this day only") adds the date to the entry's

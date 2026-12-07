@@ -347,7 +347,10 @@ const ZONES = [
   { n: 4, label: "Zone 4 · Threshold", hrPct: "77–93% HRmax", met: 11.5, if: 0.85 },
   { n: 5, label: "Zone 5 · VO2max", hrPct: "93%+ HRmax", met: 14, if: 0.95 },
 ];
-const ACTIVITY_TYPES = ["Run", "Ride", "Swim", "Row", "Strength", "Other"];
+const ACTIVITY_TYPES = ["Run", "Ride", "Swim", "Strength", "Other"];
+// Sports that were dropped from ACTIVITY_TYPES (rowing) read as "Other", so
+// older saved entries still render, chart and edit cleanly.
+function normalizeActivityType(t) { return ACTIVITY_TYPES.includes(t) ? t : "Other"; }
 const FORWARD_DAYS = 4; // how far ahead planned sessions project into the dashboard
 const CHART_DAY_WIDTH = 70; // px per day — charts render at their full data width and scroll horizontally, showing 7 days (490px) at a time by default
 
@@ -374,13 +377,13 @@ function estimatePlannedKcal(session, durationMin, weightKg, matchedRates) {
 }
 // Rough type-string -> app ACTIVITY_TYPES mapping for activities pulled from
 // Strava/intervals.icu (whose `type` fields are much more granular, e.g.
-// "VirtualRide", "WeightTraining", "Rowing").
+// "VirtualRide", "WeightTraining", "Rowing" — rowing has no type of its own
+// and lands in "Other").
 function mapToActivityType(rawType) {
   const t = (rawType || "").toLowerCase();
   if (t.includes("run") || t.includes("hike") || t.includes("walk")) return "Run";
   if (t.includes("ride") || t.includes("bike") || t.includes("cycl")) return "Ride";
   if (t.includes("swim")) return "Swim";
-  if (t.includes("row")) return "Row";
   if (t.includes("weight") || t.includes("strength") || t.includes("workout")) return "Strength";
   return "Other";
 }
@@ -604,12 +607,15 @@ function designerAdjust(schedule, occs, fn) {
 // previous. Durations are multiplied by scale × (1 + progress)^rep, then
 // quantized. With replace, planned sessions already in the target dates are
 // removed first (races never are).
-function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode }) {
+// typeScalePct (optional) is a per-sport % ({ Run: 110, Swim: 90, ... })
+// applied on top of scalePct; a sport missing from it stays at 100%.
+function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode, typeScalePct = null }) {
   const out = [];
   for (let r = 0; r < reps; r++) {
     const factor = (scalePct / 100) * Math.pow(1 + progressPct / 100, r);
     for (const o of occs) {
-      const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
+      const typePct = typeScalePct ? (typeScalePct[normalizeActivityType(o.activityType)] ?? 100) : 100;
+      const dur = quantizeMinutes(Math.round(o.durationMin * factor * (typePct / 100)), quantStep, quantMode);
       if (dur <= 0) continue;
       out.push({ occ: o, date: shiftDateKey(targetStart, placeOf(o) + r * blockDays), durationMin: dur, rep: r });
     }
@@ -1149,7 +1155,7 @@ function imCarbGPerKgForLoad(sessionKcal) {
   return imInterp(IM_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
 }
 // Calibrated (unscaled) kcal for one planned session, or null when the
-// discipline has no calibrated rate (Row/Other/race entries) — the caller
+// discipline has no calibrated rate (Other/race entries) — the caller
 // then falls back to the ordinary estimatePlannedKcal.
 function imPlannedSessionKcal(cal, session, durationMin) {
   const src = session.sourceActivity;
@@ -1389,7 +1395,9 @@ function App() {
       ]);
       setNutrition(n);
       setWeightLog(w);
-      setSchedule(sched);
+      // In memory only — the stored entry is rewritten the next time the
+      // schedule is saved.
+      setSchedule(sched.map((e) => (e.activityType && !ACTIVITY_TYPES.includes(e.activityType) ? { ...e, activityType: "Other" } : e)));
       setMatchOverrides(matchOv);
       setMacrosfirstLastAutoSync(mfLastSync);
 
@@ -4012,13 +4020,13 @@ function WeightLogTable({ weightLog, onSave, onDelete, units }) {
 
 
 const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const ACTIVITY_COLORS = { Run: coral, Ride: cyan, Swim: mint, Row: lavender, Strength: gold, Other: amber };
+const ACTIVITY_COLORS = { Run: coral, Ride: cyan, Swim: mint, Strength: gold, Other: amber };
 // Calendar chips are only ever a fraction of a 7-column grid cell (half that
 // again once the planned/actual columns split it further), so there's no
 // width to spare for "Run Z2 · 30m" once the viewport gets narrow — a
 // .cal-chip-emoji/.cal-chip-text pair (see the <style> block) swaps to these
 // under a media query rather than letting the text force the cell wider.
-const ACTIVITY_EMOJI = { Run: "🏃", Ride: "🚴", Swim: "🏊", Row: "🚣", Strength: "🏋️", Other: "⚡" };
+const ACTIVITY_EMOJI = { Run: "🏃", Ride: "🚴", Swim: "🏊", Strength: "🏋️", Other: "⚡" };
 
 const DEFAULT_TAPER_DAYS = 10; // middle of the commonly-cited 1-2 week taper window
 
@@ -4077,7 +4085,7 @@ function scheduleEntryFromForm(form) {
     ...(form.skipDates && form.skipDates.length ? { skipDates: form.skipDates } : {}) };
 }
 function scheduleFormFromEntry(s) {
-  const common = { ...emptyScheduleForm(), activityType: s.activityType, zone: s.zone, durationMin: String(s.durationMin),
+  const common = { ...emptyScheduleForm(), activityType: normalizeActivityType(s.activityType), zone: s.zone, durationMin: String(s.durationMin),
     notes: s.notes || "", sourceActivity: s.sourceActivity || null };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
@@ -5006,6 +5014,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const [copyTarget, setCopyTarget] = useState(""); // "" = the week right after the block
   const [copyReps, setCopyReps] = useState("1");
   const [copyScale, setCopyScale] = useState("100");
+  const [copyPerSport, setCopyPerSport] = useState(false);
+  const [copySportScale, setCopySportScale] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
   const [copyProgress, setCopyProgress] = useState("0");
   const [copyQuant, setCopyQuant] = useState(0);
   const [copyQuantMode, setCopyQuantMode] = useState("nearest");
@@ -5163,7 +5173,19 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
     scalePct: isNaN(parseFloat(copyScale)) ? 100 : parseFloat(copyScale),
     progressPct: isNaN(parseFloat(copyProgress)) ? 0 : parseFloat(copyProgress),
     quantStep: copyQuant, quantMode: copyQuantMode,
+    typeScalePct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
+      const v = parseFloat(copySportScale[t]);
+      return [t, isNaN(v) ? 100 : v];
+    })) : null,
   }) : [];
+  // Per-sport hours: selection vs the first pasted copy (shown by each input).
+  const sportMinutes = (list, typeOf, minOf) => {
+    const out = Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, 0]));
+    for (const x of list) out[normalizeActivityType(typeOf(x))] += minOf(x);
+    return out;
+  };
+  const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
+  const copyBySport = sportMinutes(copyPlan.filter((p) => p.rep === 0), (p) => p.occ.activityType, (p) => p.durationMin);
   const copyPerRep = Array.from({ length: reps }, (_, r) => sumMinutes(copyPlan.filter((p) => p.rep === r)));
   const targetExisting = sel ? expandPlannedOccurrences(schedule, effTarget, targetTo) : [];
   const targetRaces = races.filter((r) => r.raceDate >= effTarget && r.raceDate <= targetTo);
@@ -5415,6 +5437,28 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
                 </Field>
               )}
             </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
+              <input type="checkbox" checked={copyPerSport} onChange={(e) => setCopyPerSport(e.target.checked)} />
+              Scale per sport (on top of the overall scale)
+            </label>
+            {copyPerSport && (
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 }}>
+                {ACTIVITY_TYPES.map((t) => (
+                  <div key={t} style={{ opacity: srcBySport[t] > 0 ? 1 : 0.5 }}>
+                    <span className="fieldlabel" style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t} (%)
+                    </span>
+                    <input className="inp" type="number" min="0" step="5" value={copySportScale[t]} aria-label={`${t} scale %`}
+                      onChange={(e) => { const v = e.target.value; setCopySportScale((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 80 }} />
+                    <div style={{ fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 3 }}>
+                      {srcBySport[t] > 0 ? <>{fmtHours(srcBySport[t])} → {fmtHours(copyBySport[t])}</> : "none selected"}
+                    </div>
+                  </div>
+                ))}
+                <button type="button" className="btn-ghost" onClick={() => setCopySportScale(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])))}
+                  style={{ alignSelf: "center", padding: "6px 10px", fontSize: 12 }}>Reset</button>
+              </div>
+            )}
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
               <input type="checkbox" checked={copyReplace} onChange={(e) => setCopyReplace(e.target.checked)} />
               Replace planned sessions already in the target weeks ({targetExisting.length} there now; races are kept)

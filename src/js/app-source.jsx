@@ -2496,8 +2496,8 @@ function App() {
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <img src="/logo-header.png" alt="" width={28} height={28} style={{ borderRadius: 6, display: "block" }} />
             <div>
-              <div style={{ fontFamily: grotesk, fontWeight: 700, fontSize: 17, letterSpacing: "-0.01em" }}>Energy Balance</div>
-              <div style={{ fontSize: 11, color: dim, fontFamily: mono, marginTop: 1 }}>training demand vs. fuel intake — local build</div>
+              <div style={{ fontFamily: grotesk, fontWeight: 700, fontSize: 17, letterSpacing: "-0.01em" }}>Fourth Discipline</div>
+              <div style={{ fontSize: 11, color: dim, fontFamily: mono, marginTop: 1 }}>swim · bike · run · fuel — local build</div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>

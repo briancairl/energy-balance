@@ -1,4 +1,4 @@
-# Energy Balance — Project Context
+# Fourth Discipline (formerly Energy Balance) — Project Context
 
 For picking this project back up in a future session (with Claude or otherwise) without
 re-deriving everything from scratch. Written August 2026.
@@ -37,7 +37,7 @@ index.html    Served as-is from the project root
 | `src/python/ironman_calibrate.py` | IronMan-mode calibration (stdlib only): session-cost fit, energy-balance fit, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
-| `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` is the editable source if the mark ever needs to change. |
+| `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` (rounded icon), `logo-maskable.svg` (full-bleed, mark inside the safe zone) and `logo-small.svg` (favicon: thicker ring, no flame) are the editable sources. The mark is a lap of four arcs: three teal (swim, bike, run) and an amber one closing the lap (fuel). Re-render every PNG with `node assets/render_icons.js` (uses the preinstalled Playwright/Chromium), then rebuild the .ico with `convert assets/favicon-16x16.png assets/favicon-32x32.png assets/favicon.ico`. |
 
 Data files server.py creates/manages at runtime (gitignore-worthy, contain personal data and
 secrets — never share these):

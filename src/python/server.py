@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Energy Balance — local backend.
+Fourth Discipline (formerly Energy Balance) — local backend.
 
 Handles the Strava OAuth flow and calorie lookups server-side, because:
   1. Strava's token exchange endpoint has no CORS support, specifically so that
@@ -879,7 +879,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Energy Balance"')
+        self.send_header("WWW-Authenticate", 'Basic realm="Fourth Discipline"')
         self.send_header("Content-Length", "0")
         self.end_headers()
         return False
@@ -1648,7 +1648,7 @@ def main():
     lan_ip = get_lan_ip()
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print("Energy Balance server running.")
+    print("Fourth Discipline server running.")
     print(f"  This machine: http://localhost:{port}/")
     if lan_ip:
         print(f"  Other devices on your network: http://{lan_ip}:{port}/")

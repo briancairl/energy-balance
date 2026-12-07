@@ -185,7 +185,8 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   durations, copy the block forward (selected weeks pasted back to back, gaps closed; default start is the week
   after the block or next week, whichever is later; N times, scale %, +% per repeat, quantize, optionally
   replacing planned sessions in the target weeks — on by default when copying Actual; optional per-sport
-  scale % on top of the overall scale, `typeScalePct`; weekdays kept), add repeating sessions between two dates (expanded into single
+  scale % on top of the overall scale, `typeScalePct`, and per-sport +% per repeat that replaces the overall one
+  when filled in, `typeProgressPct`; weekdays kept), add repeating sessions between two dates (expanded into single
   sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
   result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
   `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust`, `designerDelete`,

@@ -609,13 +609,18 @@ function designerAdjust(schedule, occs, fn) {
 // removed first (races never are).
 // typeScalePct (optional) is a per-sport % ({ Run: 110, Swim: 90, ... })
 // applied on top of scalePct; a sport missing from it stays at 100%.
-function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode, typeScalePct = null }) {
+// typeProgressPct (optional) is a per-sport +% per repeat that replaces
+// progressPct for that sport; a sport missing from it uses progressPct.
+function designerCopyPlan(occs, { targetStart, placeOf, blockDays, reps, scalePct, progressPct, quantStep, quantMode,
+  typeScalePct = null, typeProgressPct = null }) {
   const out = [];
   for (let r = 0; r < reps; r++) {
-    const factor = (scalePct / 100) * Math.pow(1 + progressPct / 100, r);
     for (const o of occs) {
-      const typePct = typeScalePct ? (typeScalePct[normalizeActivityType(o.activityType)] ?? 100) : 100;
-      const dur = quantizeMinutes(Math.round(o.durationMin * factor * (typePct / 100)), quantStep, quantMode);
+      const type = normalizeActivityType(o.activityType);
+      const typePct = typeScalePct ? (typeScalePct[type] ?? 100) : 100;
+      const prog = typeProgressPct && typeProgressPct[type] != null ? typeProgressPct[type] : progressPct;
+      const factor = (scalePct / 100) * (typePct / 100) * Math.pow(1 + prog / 100, r);
+      const dur = quantizeMinutes(Math.round(o.durationMin * factor), quantStep, quantMode);
       if (dur <= 0) continue;
       out.push({ occ: o, date: shiftDateKey(targetStart, placeOf(o) + r * blockDays), durationMin: dur, rep: r });
     }
@@ -5016,6 +5021,8 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   const [copyScale, setCopyScale] = useState("100");
   const [copyPerSport, setCopyPerSport] = useState(false);
   const [copySportScale, setCopySportScale] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
+  // "" = use the overall +% per repeat for that sport.
+  const [copySportProgress, setCopySportProgress] = useState(() => Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
   const [copyProgress, setCopyProgress] = useState("0");
   const [copyQuant, setCopyQuant] = useState(0);
   const [copyQuantMode, setCopyQuantMode] = useState("nearest");
@@ -5177,6 +5184,10 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
       const v = parseFloat(copySportScale[t]);
       return [t, isNaN(v) ? 100 : v];
     })) : null,
+    typeProgressPct: copyPerSport ? Object.fromEntries(ACTIVITY_TYPES.map((t) => {
+      const v = parseFloat(copySportProgress[t]);
+      return [t, isNaN(v) ? null : v];
+    })) : null,
   }) : [];
   // Per-sport hours: selection vs the first pasted copy (shown by each input).
   const sportMinutes = (list, typeOf, minOf) => {
@@ -5186,6 +5197,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
   };
   const srcBySport = sportMinutes(selected, (o) => o.activityType, (o) => o.durationMin);
   const copyBySport = sportMinutes(copyPlan.filter((p) => p.rep === 0), (p) => p.occ.activityType, (p) => p.durationMin);
+  const lastCopyBySport = sportMinutes(copyPlan.filter((p) => p.rep === reps - 1), (p) => p.occ.activityType, (p) => p.durationMin);
   const copyPerRep = Array.from({ length: reps }, (_, r) => sumMinutes(copyPlan.filter((p) => p.rep === r)));
   const targetExisting = sel ? expandPlannedOccurrences(schedule, effTarget, targetTo) : [];
   const targetRaces = races.filter((r) => r.raceDate >= effTarget && r.raceDate <= targetTo);
@@ -5439,23 +5451,34 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
             </div>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer", marginBottom: 10 }}>
               <input type="checkbox" checked={copyPerSport} onChange={(e) => setCopyPerSport(e.target.checked)} />
-              Scale per sport (on top of the overall scale)
+              Scale per sport (scale % on top of the overall scale; +% per repeat replaces the overall one when filled in)
             </label>
             {copyPerSport && (
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 12, paddingLeft: 22 }}>
                 {ACTIVITY_TYPES.map((t) => (
                   <div key={t} style={{ opacity: srcBySport[t] > 0 ? 1 : 0.5 }}>
                     <span className="fieldlabel" style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t} (%)
+                      <span style={{ width: 9, height: 9, borderRadius: 2, background: ACTIVITY_COLORS[t], display: "inline-block" }} />{t}
                     </span>
-                    <input className="inp" type="number" min="0" step="5" value={copySportScale[t]} aria-label={`${t} scale %`}
-                      onChange={(e) => { const v = e.target.value; setCopySportScale((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 80 }} />
-                    <div style={{ fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 3 }}>
-                      {srcBySport[t] > 0 ? <>{fmtHours(srcBySport[t])} → {fmtHours(copyBySport[t])}</> : "none selected"}
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <input className="inp" type="number" min="0" step="5" value={copySportScale[t]} aria-label={`${t} scale %`} title="Scale %"
+                        onChange={(e) => { const v = e.target.value; setCopySportScale((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 70 }} />
+                      <input className="inp" type="number" step="1" value={copySportProgress[t]} aria-label={`${t} +% per repeat`}
+                        title={`+% per repeat (blank = overall, ${copyProgress || 0}%)`} placeholder={`+${copyProgress || 0}`}
+                        onChange={(e) => { const v = e.target.value; setCopySportProgress((m) => ({ ...m, [t]: v })); }} style={{ ...smallInp, width: 62 }} />
+                    </div>
+                    <div style={{ fontSize: 9.5, color: dim, marginTop: 2 }}>scale % · +%/repeat</div>
+                    <div style={{ fontSize: 10.5, color: dim, fontFamily: mono, marginTop: 2 }}>
+                      {srcBySport[t] > 0
+                        ? <>{fmtHours(srcBySport[t])} → {fmtHours(copyBySport[t])}{reps > 1 ? <> … #{reps} {fmtHours(lastCopyBySport[t])}</> : null}</>
+                        : "none selected"}
                     </div>
                   </div>
                 ))}
-                <button type="button" className="btn-ghost" onClick={() => setCopySportScale(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])))}
+                <button type="button" className="btn-ghost" onClick={() => {
+                  setCopySportScale(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, "100"])));
+                  setCopySportProgress(Object.fromEntries(ACTIVITY_TYPES.map((t) => [t, ""])));
+                }}
                   style={{ alignSelf: "center", padding: "6px 10px", fontSize: 12 }}>Reset</button>
               </div>
             )}

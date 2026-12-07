@@ -194,6 +194,32 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   pop-up `ScheduleEntryEditor`); hovering a planned chip shows a trash icon (confirm dialog); clicking a chip
   opens it for editing (the pop-up also has Delete, which is how phones delete — the chip trash is hidden
   under 700px, except in Week view). The full Races / Single / Recurring lists live behind "All sessions & races".
+  The calendar's Add offers only Single session and Race: repeating sessions are added from the Designer
+  (existing recurring entries can still be edited/deleted here).
+- Designer (`TrainingDesignerTab`): bulk editing of planned sessions. A stacked bar chart of weekly volume
+  (hours per activity type, `ACTIVITY_COLORS`, Sun–Sat weeks, stored durations before taper) over 8–52 weeks,
+  source switchable between Planned and Actual (synced activities, read-only, from `getActivityLibrary`).
+  Click a week to select it, shift-click to extend to a range, ctrl/⌘-click to add/drop single weeks (the
+  selection is a list of date ranges, `sel.ranges`), or type From/To dates; refine by type
+  (legend chips), zone, weekday, min/max duration and per-session checkboxes. Operations: scale + quantize
+  durations, copy the block forward (selected weeks pasted back to back, gaps closed; default start is the week
+  after the block or next week, whichever is later; N times, scale %, +% per repeat, quantize, optionally
+  replacing planned sessions in the target weeks — on by default when copying Actual; optional per-sport
+  scale % on top of the overall scale, `typeScalePct`, and per-sport +% per repeat that replaces the overall one
+  when filled in, `typeProgressPct`; weekdays kept), add repeating sessions between two dates (expanded into single
+  sessions — `expandRepeatingToSingles`), delete. One-level Undo, only while the schedule is still exactly the
+  result of that operation. A single-week selection renders `ScheduleTab` embedded (`embedWeekStart`,
+  `highlightKeys`) below. Pure helpers (`expandPlannedOccurrences`, `designerAdjust`, `designerDelete`,
+  `designerCopyPlan`, `designerCopy`) sit next to `getRaces`. Rules: races are never selected, edited, copied
+  or deleted; a changed day of a recurring series is split out as a single (series gets a `skipDates` entry);
+  an edited plan-imported single loses `source` (kept as `editedFrom`) so a re-import doesn't undo it — the
+  importer then skips that date via `covered_by_existing`.
+- Sports (`ACTIVITY_TYPES`): Run, Ride, Swim, Strength, Other. Rowing was removed: synced rowing maps to Other,
+  and stored entries with an unknown type (old "Row") are read as Other (`normalizeActivityType`; rewritten on
+  the next schedule save).
+- Week start: `profile.weekStart` (0 = Sunday, default; 1 = Monday), toggled in the Schedule calendar header
+  and the Designer header (`WeekStartToggle`). `weekStartKey(key, ws)` / `weekdayOrder(ws)`; drives the month
+  grid, Week view, designer weeks and the weekday button order. Changing it clears the designer selection.
 - Pop-outs (`Modal`) are capped at the viewport height: title and sub-tabs (`toolbar` prop) stay fixed and
   only the body scrolls (table headers are sticky inside it).
   Deleting one occurrence of a recurring session ("Skip this day only") adds the date to the entry's

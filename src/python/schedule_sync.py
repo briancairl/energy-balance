@@ -40,6 +40,8 @@ import re
 import string
 import datetime as dt
 
+from calendar_export import clean_time
+
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -290,6 +292,10 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
                 entry["fuel"] = fuel
             if s.get("key") is True:
                 entry["key"] = True
+            # Optional planned start time ("HH:MM"); left out = not specified.
+            start_time = clean_time(s.get("startTime") or s.get("time"))
+            if start_time:
+                entry["startTime"] = start_time
             new_entries.append(entry)
             n_sessions += 1
 

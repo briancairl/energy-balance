@@ -39,6 +39,16 @@ class ZoneAndFuel(unittest.TestCase):
         self.assertEqual(by_type["Run"]["zone"], 3)
         self.assertNotIn("fuel", by_type["Run"])
 
+    def test_start_time_carried(self):
+        plan = _plan_with_week([
+            {"day": "Sat", "disc": "bike", "title": "Bike — Long", "detail": "easy", "mins": 120, "startTime": "7:00"},
+            {"day": "Tue", "disc": "run", "title": "Run — Easy", "detail": "easy", "mins": 40, "time": "nope"},
+        ])
+        sched, _ = ss.sync_plan_into_store({"training-schedule": []}, plan, "p")
+        by_type = {e["activityType"]: e for e in sched if e.get("kind") == "single"}
+        self.assertEqual(by_type["Ride"]["startTime"], "07:00")
+        self.assertNotIn("startTime", by_type["Run"])  # not specified
+
     def test_bad_zone_falls_back(self):
         self.assertEqual(ss.session_zone({"disc": "bike", "title": "Bike", "detail": "", "zone": 9}), 2)
         self.assertEqual(ss.session_zone({"disc": "bike", "title": "Bike", "detail": "", "zone": True}), 2)

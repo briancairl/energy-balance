@@ -105,6 +105,24 @@ MacrosFirst (optional):
      config.json) to write this app's targets into your MacrosFirst
      Nutritional Plan on every Sync and nightly auto-sync. This switches an
      Autopilot/Copilot plan to Manual.
+
+Calendar export (optional, Setup -> Calendar export):
+  Planned sessions and races go to Google Calendar through its API (a
+  dedicated "Training (Energy Balance)" calendar by default), or to any
+  calendar app as an .ics download / subscription feed. Sessions with a
+  start time become timed events; ones without (the default) all-day events.
+  Google: create an OAuth client ("Web application", redirect URI
+  http://localhost:<port>/gcal/callback, Google Calendar API enabled), set
+  google_client_id / google_client_secret in config.json, restart, and click
+  "Connect Google Calendar" from localhost. See google_calendar.py.
+    GET  /gcal/login, /gcal/callback           OAuth (localhost only)
+    GET  /api/gcal/status, /api/gcal/calendars
+    POST /api/gcal/settings, /api/gcal/sync, /api/gcal/remove, /api/gcal/disconnect
+    GET  /api/calendar/export.ics?from=&to=    download (login required)
+    POST /api/calendar/feed  {enabled}         create/rotate/disable the feed
+    GET  /calendar/feed/<token>.ics            subscription feed (token only,
+                                               no login: calendar apps can't
+                                               send one)
 """
 
 import base64
@@ -127,6 +145,8 @@ import schedule_sync
 import ironman_calibrate
 import expenditure_audit
 import macrosfirst_targets
+import calendar_export
+import google_calendar
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -155,6 +175,7 @@ TOKENS_PATH = os.path.join(SECRETS_DIR, "tokens.json")
 CACHE_PATH = os.path.join(CACHES_DIR, "strava_cache.json")
 INTERVALS_CACHE_PATH = os.path.join(CACHES_DIR, "intervals_cache.json")
 STORE_PATH = os.path.join(SECRETS_DIR, "app_store.json")
+GOOGLE_TOKENS_PATH = os.path.join(SECRETS_DIR, "google_tokens.json")
 SCHEDULE_SOURCES_DIR = os.path.join(DATA_CONFIGS_DIR, "schedule_sources")
 TLS_CERT_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.crt")
 TLS_KEY_PATH = os.path.join(DATA_CONFIGS_DIR, "tailscale.key")
@@ -747,6 +768,7 @@ def schedule_sources_sync_loop(poll_seconds=30):
                         print(f"[schedule-sync] {line}")
                     return s
                 update_store(mutate)
+                schedule_gcal_autosync("plan file changed")
             except Exception as e:
                 # A syntactically-valid-JSON-but-wrong-shape file (missing keys
                 # a plan/entries file is expected to have) must not take the
@@ -798,6 +820,173 @@ def run_ironman_calibration():
         return s
     update_store(mutate)
     return calibration
+
+
+# ---------- calendar export (Google Calendar + .ics) ----------
+# Settings live in the store (`calendar-export`): target Google calendar,
+# how far ahead to export, auto-sync, and the browser's time zone (the
+# Docker image has none, see macrosfirst_local_today). The last Google sync's
+# outcome is at `calendar-export-last`; the subscription feed token at
+# `calendar-feed`. Google OAuth tokens are a secrets file like Strava's.
+CALENDAR_SETTINGS_KEY = "calendar-export"
+CALENDAR_LAST_KEY = "calendar-export-last"
+CALENDAR_FEED_KEY = "calendar-feed"
+CALENDAR_DEFAULTS = {"calendarId": None, "calendarSummary": None, "weeksAhead": 12, "pastDays": 7,
+                     "autoSync": False, "timeZone": None, "tzOffsetMin": None}
+GCAL_AUTOSYNC_DELAY = 20  # seconds: batches a burst of schedule edits into one sync
+_gcal_lock = threading.Lock()
+_gcal_timer = None
+_gcal_timer_lock = threading.Lock()
+_gcal_oauth_states = {}  # state -> issued-at, for the OAuth round trip
+
+
+def get_google_config():
+    cfg = load_json(CONFIG_PATH, {}) or {}
+    cid, secret = cfg.get("google_client_id"), cfg.get("google_client_secret")
+    if not cid or not secret or cid.startswith("YOUR_"):
+        return None
+    return {"client_id": cid, "client_secret": secret, "port": cfg.get("port") or 8081}
+
+
+def gcal_redirect_uri(gcfg):
+    return f"http://localhost:{gcfg['port']}/gcal/callback"
+
+
+def get_calendar_settings(store=None):
+    store = store if store is not None else load_store()
+    return {**CALENDAR_DEFAULTS, **(store.get(CALENDAR_SETTINGS_KEY) or {})}
+
+
+def calendar_local_today(settings):
+    tz = settings.get("timeZone")
+    if tz:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tz)).date()
+        except Exception:
+            pass  # no tzdata in the image: fall back to the saved UTC offset
+    return macrosfirst_local_today(settings.get("tzOffsetMin"))
+
+
+def calendar_window(settings, from_date=None, to_date=None):
+    today = calendar_local_today(settings)
+    weeks = max(1, min(104, int(settings.get("weeksAhead") or 12)))
+    past = max(0, min(365, int(settings.get("pastDays") if settings.get("pastDays") is not None else 7)))
+    lo = from_date if from_date and DATE_RE.match(from_date) else (today - timedelta(days=past)).isoformat()
+    hi = to_date if to_date and DATE_RE.match(to_date) else (today + timedelta(weeks=weeks)).isoformat()
+    return lo, hi
+
+
+def google_access_token():
+    """A valid access token, refreshing it if it's about to expire; None if
+    not connected (or the refresh token was revoked)."""
+    gcfg = get_google_config()
+    tokens = load_json(GOOGLE_TOKENS_PATH)
+    if not gcfg or not tokens or not tokens.get("refresh_token"):
+        return None
+    if tokens.get("expires_at", 0) > time.time() + 60:
+        return tokens["access_token"]
+    try:
+        res = google_calendar.refresh(gcfg["client_id"], gcfg["client_secret"], tokens["refresh_token"], OUTBOUND_HEADERS)
+    except google_calendar.GoogleApiError as e:
+        print(f"[gcal] token refresh failed: {e}")
+        return None
+    tokens["access_token"] = res["access_token"]
+    tokens["expires_at"] = time.time() + int(res.get("expires_in", 3600))
+    if res.get("refresh_token"):
+        tokens["refresh_token"] = res["refresh_token"]
+    with _json_lock:
+        save_json(GOOGLE_TOKENS_PATH, tokens)
+    return tokens["access_token"]
+
+
+def gcal_client():
+    token = google_access_token()
+    return google_calendar.Client(token, OUTBOUND_HEADERS) if token else None
+
+
+def run_gcal_sync(trigger, from_date=None, to_date=None, overrides=None):
+    """Exports the schedule to the configured Google calendar over the
+    window, creating the dedicated calendar first if none is picked yet.
+    Records the outcome at calendar-export-last and returns it."""
+    with _gcal_lock:
+        client = gcal_client()
+        if not client:
+            raise RuntimeError("Google Calendar is not connected.")
+        store = load_store()
+        settings = {**get_calendar_settings(store), **(overrides or {})}
+        if not settings.get("calendarId"):
+            cal = client.create_calendar(google_calendar.DEFAULT_CALENDAR_NAME, settings.get("timeZone"))
+            settings["calendarId"], settings["calendarSummary"] = cal["id"], cal.get("summary")
+        lo, hi = calendar_window(settings, from_date, to_date)
+        try:
+            result = google_calendar.sync_range(client, settings["calendarId"], store.get("training-schedule") or [],
+                                                lo, hi, settings.get("timeZone"))
+        except google_calendar.GoogleApiError as e:
+            if e.status == 404:  # calendar deleted on Google's side: forget it
+                def forget(s):
+                    s[CALENDAR_SETTINGS_KEY] = {**get_calendar_settings(s), "calendarId": None, "calendarSummary": None}
+                    return s
+                update_store(forget)
+                raise RuntimeError("The selected Google calendar no longer exists. Pick another one (or let the app create one) and export again.")
+            raise
+        last = {**result, "from": lo, "to": hi, "calendarId": settings["calendarId"],
+                "calendarSummary": settings.get("calendarSummary"), "trigger": trigger,
+                "time": datetime.utcnow().isoformat(timespec="seconds") + "Z", "ok": not result.get("failed")}
+
+        def save(s):
+            s[CALENDAR_SETTINGS_KEY] = {**get_calendar_settings(s), **(overrides or {}),
+                                        "calendarId": settings["calendarId"], "calendarSummary": settings.get("calendarSummary")}
+            s[CALENDAR_LAST_KEY] = last
+            return s
+        update_store(save)
+        return last
+
+
+def record_gcal_error(trigger, err):
+    def save(s):
+        s[CALENDAR_LAST_KEY] = {"ok": False, "error": str(err), "trigger": trigger,
+                                "time": datetime.utcnow().isoformat(timespec="seconds") + "Z"}
+        return s
+    update_store(save)
+
+
+def _gcal_autosync_now(trigger):
+    try:
+        last = run_gcal_sync(trigger)
+        print(f"[gcal] {trigger}: +{last['inserted']} ~{last['updated']} -{last['deleted']} "
+              f"({last['unchanged']} unchanged) {last['from']}..{last['to']}")
+    except Exception as e:
+        print(f"[gcal] {trigger}: sync failed: {e}")
+        record_gcal_error(trigger, e)
+
+
+def schedule_gcal_autosync(trigger="schedule changed"):
+    """Debounced: called after every schedule write; syncs once things go
+    quiet, and only if auto-sync is on and Google is connected."""
+    global _gcal_timer
+    if not get_calendar_settings().get("autoSync") or not get_google_config() or not os.path.exists(GOOGLE_TOKENS_PATH):
+        return
+    with _gcal_timer_lock:
+        if _gcal_timer:
+            _gcal_timer.cancel()
+        _gcal_timer = threading.Timer(GCAL_AUTOSYNC_DELAY, _gcal_autosync_now, args=(trigger,))
+        _gcal_timer.daemon = True
+        _gcal_timer.start()
+
+
+def gcal_daily_sync_loop():
+    """Rolls the exported window forward once a day (auto-sync only)."""
+    while True:
+        time.sleep(seconds_until_next(4, 30))
+        if get_calendar_settings().get("autoSync") and get_google_config() and os.path.exists(GOOGLE_TOKENS_PATH):
+            _gcal_autosync_now("daily")
+
+
+def calendar_ics_for(settings, from_date=None, to_date=None):
+    lo, hi = calendar_window(settings, from_date, to_date)
+    events = calendar_export.build_events(load_store().get("training-schedule") or [], lo, hi)
+    return calendar_export.to_ics(events), lo, hi
 
 
 def ensure_auth_config():
@@ -926,11 +1115,41 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"null"
         return json.loads(raw.decode())
 
-    def do_GET(self):
-        if not self._check_auth():
+    def _send_ics(self, text, filename=None):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/calendar; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_calendar_feed(self, path):
+        """Calendar apps subscribing to a URL can't do the login prompt, so
+        the feed is authorized by its unguessable token alone (rotatable /
+        disable-able from Setup). It exposes only the training schedule."""
+        token = path[len("/calendar/feed/"):]
+        if token.endswith(".ics"):
+            token = token[:-4]
+        feed = load_store().get(CALENDAR_FEED_KEY) or {}
+        expected = feed.get("token") or ""
+        if not expected or not secrets.compare_digest(token.encode(), expected.encode()):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
+        text, _, _ = calendar_ics_for(get_calendar_settings())
+        return self._send_ics(text)
+
+    def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path.startswith("/calendar/feed/"):
+            return self._serve_calendar_feed(path)
+        if not self._check_auth():
+            return
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/":
@@ -992,6 +1211,97 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/")
             self.end_headers()
             return
+
+        # Google Calendar OAuth. Same localhost-only constraint as Strava:
+        # Google accepts plain-http redirect URIs only for localhost.
+        if path == "/gcal/login":
+            gcfg = get_google_config()
+            if not gcfg:
+                return self._send_html(MISSING_GOOGLE_CONFIG_HTML, 500)
+            host = (self.headers.get("Host") or "").split(":")[0]
+            if host not in ("localhost", "127.0.0.1"):
+                return self._send_html(WRONG_HOST_LOGIN_HTML.format(port=gcfg["port"]), 400)
+            state = secrets.token_urlsafe(24)
+            now = time.time()
+            for k in [k for k, t in _gcal_oauth_states.items() if now - t > 900]:
+                _gcal_oauth_states.pop(k, None)
+            _gcal_oauth_states[state] = now
+            self.send_response(302)
+            self.send_header("Location", google_calendar.authorize_url(gcfg["client_id"], gcal_redirect_uri(gcfg), state))
+            self.end_headers()
+            return
+
+        if path == "/gcal/callback":
+            gcfg = get_google_config()
+            if not gcfg:
+                return self._send_html(MISSING_GOOGLE_CONFIG_HTML, 500)
+            error = qs.get("error", [None])[0]
+            if error:
+                return self._send_html(f"<h2>Google authorization failed</h2><p>{html_escape(error)}</p><p><a href='/'>Back to the app</a></p>", 400)
+            state = qs.get("state", [""])[0]
+            if not state or _gcal_oauth_states.pop(state, None) is None:
+                return self._send_html("<h2>Authorization expired</h2><p>Start again from Setup → Calendar export.</p><p><a href='/'>Back to the app</a></p>", 400)
+            code = qs.get("code", [None])[0]
+            if not code:
+                return self._send_html("<h2>Missing authorization code</h2>", 400)
+            try:
+                res = google_calendar.exchange_code(gcfg["client_id"], gcfg["client_secret"], code,
+                                                    gcal_redirect_uri(gcfg), OUTBOUND_HEADERS)
+            except google_calendar.GoogleApiError as e:
+                return self._send_html(f"<h2>Token exchange failed</h2><pre>{html_escape(str(e))}</pre>", 500)
+            old = load_json(GOOGLE_TOKENS_PATH) or {}
+            tokens = {
+                "access_token": res["access_token"],
+                # Google only re-sends a refresh token on a fresh consent.
+                "refresh_token": res.get("refresh_token") or old.get("refresh_token"),
+                "expires_at": time.time() + int(res.get("expires_in", 3600)),
+                "email": google_calendar.email_from_id_token(res.get("id_token", "")) or old.get("email"),
+            }
+            with _json_lock:
+                save_json(GOOGLE_TOKENS_PATH, tokens)
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.end_headers()
+            return
+
+        if path == "/api/gcal/status":
+            gcfg = get_google_config()
+            store = load_store()
+            tokens = load_json(GOOGLE_TOKENS_PATH) if gcfg else None
+            feed = store.get(CALENDAR_FEED_KEY) or {}
+            return self._send_json({
+                "configured": bool(gcfg),
+                "connected": bool(tokens and tokens.get("refresh_token")),
+                "email": (tokens or {}).get("email"),
+                "redirectUri": gcal_redirect_uri(gcfg) if gcfg else None,
+                "settings": get_calendar_settings(store),
+                "last": store.get(CALENDAR_LAST_KEY),
+                "feedPath": f"/calendar/feed/{feed['token']}.ics" if feed.get("token") else None,
+            })
+
+        if path == "/api/gcal/calendars":
+            try:
+                client = gcal_client()
+                if not client:
+                    return self._send_json({"error": "Google Calendar is not connected."}, 409)
+                cals = client.list_calendars()
+            except google_calendar.GoogleApiError as e:
+                return self._send_json({"error": str(e)}, 502)
+            except urllib.error.URLError as e:
+                return self._send_json({"error": f"Could not reach Google: {e.reason}"}, 502)
+            return self._send_json({"calendars": [
+                {"id": c["id"], "summary": c.get("summaryOverride") or c.get("summary") or c["id"],
+                 "primary": bool(c.get("primary")), "accessRole": c.get("accessRole"),
+                 "color": c.get("backgroundColor")}
+                for c in cals]})
+
+        if path == "/api/calendar/export.ics":
+            settings = get_calendar_settings()
+            tz = qs.get("tz", [None])[0]
+            if tz:
+                settings["timeZone"] = tz
+            text, lo, hi = calendar_ics_for(settings, qs.get("from", [None])[0], qs.get("to", [None])[0])
+            return self._send_ics(text, filename=f"training-{lo}-to-{hi}.ics")
 
         if path == "/api/macrosfirst/status":
             mcfg = get_macrosfirst_config()
@@ -1295,6 +1605,8 @@ class Handler(BaseHTTPRequestHandler):
                 s[key] = value
                 return s
             update_store(mutate)
+            if key == "training-schedule":
+                schedule_gcal_autosync()
             return self._send_json({"ok": True, "key": key})
 
         if path == "/api/update":
@@ -1563,6 +1875,7 @@ class Handler(BaseHTTPRequestHandler):
 
             for line in summary:
                 print(f"[schedule-import] {line}")
+            schedule_gcal_autosync("plan imported")
             return self._send_json({
                 "ok": True,
                 "source": source_tag,
@@ -1570,6 +1883,103 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": summary,
                 "schedule": result["training-schedule"],
             })
+
+        # Calendar export settings: target calendar, window, auto-sync and
+        # the browser's time zone (sent with every settings save and sync).
+        if path in ("/api/gcal/settings", "/api/gcal/sync"):
+            try:
+                body = self._read_json_body() or {}
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            if not isinstance(body, dict):
+                return self._send_json({"error": "expected a JSON object"}, 400)
+            patch = {}
+            if "calendarId" in body:
+                cid = body.get("calendarId")
+                patch["calendarId"] = cid if isinstance(cid, str) and cid else None
+                summary = body.get("calendarSummary")
+                patch["calendarSummary"] = summary if isinstance(summary, str) and patch["calendarId"] else None
+            for k, lo_, hi_ in (("weeksAhead", 1, 104), ("pastDays", 0, 365)):
+                if k in body:
+                    try:
+                        patch[k] = max(lo_, min(hi_, int(body[k])))
+                    except (TypeError, ValueError):
+                        return self._send_json({"error": f"{k} must be a number"}, 400)
+            if "autoSync" in body:
+                patch["autoSync"] = body["autoSync"] is True
+            if isinstance(body.get("timeZone"), str) and len(body["timeZone"]) < 64:
+                patch["timeZone"] = body["timeZone"]
+            off = body.get("tzOffsetMin")
+            if isinstance(off, (int, float)) and not isinstance(off, bool) and abs(off) <= 14 * 60:
+                patch["tzOffsetMin"] = off
+
+            def save(s):
+                s[CALENDAR_SETTINGS_KEY] = {**get_calendar_settings(s), **patch}
+                return s
+            store = update_store(save)
+            if path == "/api/gcal/settings":
+                if patch.get("autoSync"):
+                    schedule_gcal_autosync("auto-sync turned on")
+                return self._send_json({"ok": True, "settings": get_calendar_settings(store)})
+            try:
+                last = run_gcal_sync("manual", body.get("from"), body.get("to"))
+            except (RuntimeError, google_calendar.GoogleApiError) as e:
+                record_gcal_error("manual", e)
+                return self._send_json({"error": str(e)}, 502)
+            except urllib.error.URLError as e:
+                record_gcal_error("manual", e)
+                return self._send_json({"error": f"Could not reach Google: {e.reason}"}, 502)
+            return self._send_json({"ok": True, "last": last, "settings": get_calendar_settings()})
+
+        # Deletes every event this app created in the selected calendar.
+        if path == "/api/gcal/remove":
+            settings = get_calendar_settings()
+            client = gcal_client()
+            if not client:
+                return self._send_json({"error": "Google Calendar is not connected."}, 409)
+            if not settings.get("calendarId"):
+                return self._send_json({"ok": True, "deleted": 0})
+            try:
+                with _gcal_lock:
+                    n = google_calendar.remove_all(client, settings["calendarId"])
+            except google_calendar.GoogleApiError as e:
+                return self._send_json({"error": str(e)}, 502)
+
+            def save(s):
+                s[CALENDAR_LAST_KEY] = {"ok": True, "removed": n, "trigger": "remove",
+                                        "calendarSummary": settings.get("calendarSummary"),
+                                        "time": datetime.utcnow().isoformat(timespec="seconds") + "Z"}
+                s[CALENDAR_SETTINGS_KEY] = {**get_calendar_settings(s), "autoSync": False}
+                return s
+            update_store(save)
+            return self._send_json({"ok": True, "deleted": n})
+
+        if path == "/api/gcal/disconnect":
+            tokens = load_json(GOOGLE_TOKENS_PATH) or {}
+            if tokens.get("refresh_token"):
+                google_calendar.revoke(tokens["refresh_token"], OUTBOUND_HEADERS)
+            if os.path.exists(GOOGLE_TOKENS_PATH):
+                os.remove(GOOGLE_TOKENS_PATH)
+            return self._send_json({"ok": True})
+
+        # {"enabled": true} creates (or rotates) the subscription feed's
+        # token; {"enabled": false} turns the feed off.
+        if path == "/api/calendar/feed":
+            try:
+                body = self._read_json_body() or {}
+            except json.JSONDecodeError:
+                return self._send_json({"error": "invalid JSON body"}, 400)
+            enabled = isinstance(body, dict) and body.get("enabled") is True
+            token = secrets.token_urlsafe(32) if enabled else None
+
+            def save(s):
+                if token:
+                    s[CALENDAR_FEED_KEY] = {"token": token, "created": datetime.utcnow().isoformat(timespec="seconds") + "Z"}
+                else:
+                    s.pop(CALENDAR_FEED_KEY, None)
+                return s
+            update_store(save)
+            return self._send_json({"ok": True, "feedPath": f"/calendar/feed/{token}.ics" if token else None})
 
         # Re-fits IronMan-mode calibration on demand (Setup -> Goal ->
         # "Recalibrate"). Writes `ironman-calibration` via update_store.
@@ -1626,6 +2036,22 @@ strava.com/settings/api</a> (set Authorization Callback Domain to <code>localhos
 then restart the server.</p>
 """
 
+MISSING_GOOGLE_CONFIG_HTML = """
+<h2>Google Calendar isn't configured</h2>
+<p>Create an OAuth client ID (type <b>Web application</b>) in the
+<a href="https://console.cloud.google.com/apis/credentials">Google Cloud console</a>,
+enable the Google Calendar API for that project, and add the authorized redirect URI
+<code>http://localhost:&lt;port&gt;/gcal/callback</code>. Then set
+<code>google_client_id</code> and <code>google_client_secret</code> in
+<code>configs/config.json</code> and restart the server.</p>
+"""
+
+
+def html_escape(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
 WRONG_HOST_LOGIN_HTML = """
 <h2>Connect from this machine, not over the network</h2>
 <p>This OAuth callback is tied to the domain registered with the provider
@@ -1668,6 +2094,9 @@ def main():
         print("  MacrosFirst auto-sync scheduled (set macrosfirst_sync_time in config.json, default 04:00).")
 
     threading.Thread(target=schedule_sources_sync_loop, daemon=True).start()
+    threading.Thread(target=gcal_daily_sync_loop, daemon=True).start()
+    if get_google_config():
+        print("  Google Calendar export configured (Setup → Calendar export).")
     n_sources = len(schedule_sync.discover_schedule_sources(SCHEDULE_SOURCES_DIR))
     print(f"  Watching schedule_sources/ for training-plan changes ({n_sources} file(s) found).")
 

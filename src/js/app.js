@@ -373,6 +373,7 @@
           rawType: a.type,
           activityType: mapToActivityType(a.type),
           durationMin,
+          startTime: /^\d{2}:\d{2}/.test((a.start_date_local || "").slice(11, 16)) ? a.start_date_local.slice(11, 16) : null,
           kcal: Math.round(kcal),
           intensityFactor: IF,
           zone: nearestZone(IF)
@@ -426,6 +427,7 @@
       activityType: s.activityType,
       zone: s.zone,
       durationMin: s.durationMin || 0,
+      startTime: s.startTime || null,
       notes: s.notes || "",
       source: s.source || null,
       entry: s
@@ -459,6 +461,7 @@
       activityType: a.activityType,
       zone: a.zone,
       durationMin: a.durationMin,
+      startTime: a.startTime || null,
       notes: a.name,
       activity: a
     })).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
@@ -483,6 +486,7 @@
       date,
       notes: o.notes || ""
     };
+    if (o.startTime) e.startTime = o.startTime;
     if (o.actual) {
       const a = o.activity;
       e.sourceActivity = { key: a.key, date: a.date, name: a.name, durationMin: a.durationMin, kcal: a.kcal, intensityFactor: a.intensityFactor };
@@ -582,6 +586,7 @@
         date: k,
         notes: entry.notes || ""
       };
+      if (entry.startTime) e.startTime = entry.startTime;
       if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
       out.push(e);
     }
@@ -1916,6 +1921,7 @@
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         .spin { animation: spin 1s linear infinite; }
         .cal-chip-emoji { display: none; }
+        .cal-chip-time { font-weight: 700; opacity: 0.8; }
         @media (max-width: 700px) {
           .cal-chip-text { display: none; }
           .cal-chip-emoji { display: inline; }
@@ -2480,6 +2486,13 @@
         )
       },
       {
+        id: "calendar-export",
+        title: "Calendar export",
+        icon: ICONS.calendar,
+        keywords: "google calendar ics ical export sync apple outlook subscribe feed webcal workouts start time",
+        content: /* @__PURE__ */ React.createElement(CalendarExportCard, null)
+      },
+      {
         id: "update",
         title: "App update",
         icon: ICONS.download,
@@ -2487,7 +2500,179 @@
         content: /* @__PURE__ */ React.createElement(UpdateCard, null)
       }
     ];
-    return /* @__PURE__ */ React.createElement(PanelList, { storageKey: "setup", panels, placeholder: "Search setup (strava, protein, goal\u2026)" });
+    return /* @__PURE__ */ React.createElement(PanelList, { storageKey: "setup", panels, placeholder: "Search setup (strava, protein, calendar\u2026)" });
+  }
+  const CAL_WEEK_CHOICES = [4, 8, 12, 16, 26, 52];
+  const GCAL_NEW_CALENDAR_NAME = "Training (Energy Balance)";
+  function browserTimeZone() {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+    } catch {
+      return null;
+    }
+  }
+  function calendarTzPayload() {
+    return { timeZone: browserTimeZone(), tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() };
+  }
+  async function postJson(url, body2) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body2 || {}) });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+    }
+    if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+    return data;
+  }
+  function fmtCalDate(key) {
+    return (/* @__PURE__ */ new Date(key + "T00:00:00")).toLocaleDateString(void 0, { month: "short", day: "numeric" });
+  }
+  function CalendarExportCard() {
+    const [info, setInfo] = useState(null);
+    const [loadError, setLoadError] = useState(null);
+    const [calendars, setCalendars] = useState(null);
+    const [calError, setCalError] = useState(null);
+    const [busy, setBusy] = useState(null);
+    const [error, setError] = useState(null);
+    const [confirmRemove, setConfirmRemove] = useState(false);
+    const [copied, setCopied] = useState(false);
+    const [calChanged, setCalChanged] = useState(false);
+    async function load() {
+      try {
+        const res = await fetch("/api/gcal/status");
+        if (!res.ok) throw new Error();
+        setInfo(await res.json());
+        setLoadError(null);
+      } catch {
+        setLoadError("Can't reach the local server.");
+      }
+    }
+    async function loadCalendars() {
+      setCalError(null);
+      try {
+        const res = await fetch("/api/gcal/calendars");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `Could not list calendars (${res.status}).`);
+        setCalendars(data.calendars);
+      } catch (e) {
+        setCalError(e.message);
+        setCalendars([]);
+      }
+    }
+    useEffect(() => {
+      load();
+    }, []);
+    useEffect(() => {
+      if ((info == null ? void 0 : info.connected) && calendars === null) loadCalendars();
+    }, [info == null ? void 0 : info.connected]);
+    async function run(kind, fn) {
+      setBusy(kind);
+      setError(null);
+      try {
+        await fn();
+      } catch (e) {
+        setError(e.message || "Something went wrong.");
+      } finally {
+        setBusy(null);
+      }
+    }
+    const saveSettings = (patch) => run("settings", async () => {
+      const data = await postJson("/api/gcal/settings", { ...patch, ...calendarTzPayload() });
+      setInfo((i) => ({ ...i, settings: data.settings }));
+    });
+    const exportNow = () => run("sync", async () => {
+      const hadCalendar = !!info.settings.calendarId;
+      try {
+        const data = await postJson("/api/gcal/sync", calendarTzPayload());
+        setInfo((i) => ({ ...i, settings: data.settings, last: data.last }));
+        setCalChanged(false);
+        if (!hadCalendar) loadCalendars();
+      } finally {
+        load();
+      }
+    });
+    const removeAll = () => run("remove", async () => {
+      await postJson("/api/gcal/remove");
+      setConfirmRemove(false);
+      await load();
+    });
+    const disconnect = () => run("disconnect", async () => {
+      await postJson("/api/gcal/disconnect");
+      setCalendars(null);
+      await load();
+    });
+    const setFeed = (enabled) => run("feed", async () => {
+      const data = await postJson("/api/calendar/feed", { enabled });
+      setInfo((i) => ({ ...i, feedPath: data.feedPath }));
+    });
+    if (loadError) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: coral } }, loadError);
+    if (!info) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Checking\u2026");
+    const st = info.settings || {};
+    const last = info.last;
+    const isLocal = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+    const port = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+    const feedUrl = info.feedPath ? `${window.location.origin}${info.feedPath}` : null;
+    const icsHref = `/api/calendar/export.ics?tz=${encodeURIComponent(browserTimeZone() || "")}`;
+    const calOptions = calendars || [];
+    const selectedKnown = !st.calendarId || calOptions.some((c) => c.id === st.calendarId);
+    const heading = (icon, color, text, extra) => /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: icon, size: 15, color }), " ", text, " ", extra);
+    return /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 } }, "Sends planned sessions and races to your calendar, from a week ago to ", st.weeksAhead || 12, " weeks ahead. Sessions with a start time become timed events; ones without (start time not specified) become all-day events. Set a start time when adding or editing a session."), heading(ICONS.calendar, cyan, "Google Calendar"), !info.configured ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.6 } }, "Not configured. One-time setup:", /* @__PURE__ */ React.createElement("ol", { style: { margin: "6px 0 0", paddingLeft: 20 } }, /* @__PURE__ */ React.createElement("li", null, "In the ", /* @__PURE__ */ React.createElement("a", { href: "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com", target: "_blank", rel: "noreferrer", style: { color: cyan } }, "Google Cloud console"), ", create a project and enable the Google Calendar API."), /* @__PURE__ */ React.createElement("li", null, "Set up the OAuth consent screen (External) and add your Google account as a test user."), /* @__PURE__ */ React.createElement("li", null, "Create an OAuth client ID of type ", /* @__PURE__ */ React.createElement("b", null, "Web application"), " with the redirect URI ", /* @__PURE__ */ React.createElement("code", null, "http://localhost:", port, "/gcal/callback"), "."), /* @__PURE__ */ React.createElement("li", null, "Put its ID and secret in ", /* @__PURE__ */ React.createElement("code", null, "config.json"), " as ", /* @__PURE__ */ React.createElement("code", null, "google_client_id"), " / ", /* @__PURE__ */ React.createElement("code", null, "google_client_secret"), " and restart the server."))) : !info.connected ? isLocal ? /* @__PURE__ */ React.createElement("a", { className: "btn-primary", href: "/gcal/login", style: { textDecoration: "none", width: "fit-content" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: ink }), " Connect Google Calendar") : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, lineHeight: 1.5 } }, "Connect from ", /* @__PURE__ */ React.createElement("code", null, "http://localhost:", port, "/"), " on the computer running ", /* @__PURE__ */ React.createElement("code", null, "server.py"), " \u2014 Google only allows that address for this kind of app. Every device shares the connection once it's made.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 14 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 15, color: mint }), /* @__PURE__ */ React.createElement("span", null, "Connected", info.email ? ` as ${info.email}` : ""), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: disconnect, disabled: !!busy, style: { marginLeft: "auto", padding: "5px 10px", fontSize: 12 } }, busy === "disconnect" ? "Disconnecting\u2026" : "Disconnect")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(220px, 100%), 1fr))", gap: 14, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(Field, { label: "Calendar" }, /* @__PURE__ */ React.createElement(
+      "select",
+      {
+        className: "inp",
+        value: st.calendarId || "",
+        disabled: !!busy,
+        onChange: (e) => {
+          const c = calOptions.find((x) => x.id === e.target.value);
+          setCalChanged(!!last && last.ok);
+          saveSettings({ calendarId: e.target.value || null, calendarSummary: c ? c.summary : null });
+        }
+      },
+      /* @__PURE__ */ React.createElement("option", { value: "" }, `New calendar: \u201C${GCAL_NEW_CALENDAR_NAME}\u201D`),
+      !selectedKnown && /* @__PURE__ */ React.createElement("option", { value: st.calendarId }, st.calendarSummary || st.calendarId),
+      calOptions.map((c) => /* @__PURE__ */ React.createElement("option", { key: c.id, value: c.id }, c.summary, c.primary ? " (primary)" : ""))
+    )), /* @__PURE__ */ React.createElement(Field, { label: "Export ahead" }, /* @__PURE__ */ React.createElement(
+      "select",
+      {
+        className: "inp",
+        value: st.weeksAhead || 12,
+        disabled: !!busy,
+        onChange: (e) => saveSettings({ weeksAhead: parseInt(e.target.value) })
+      },
+      CAL_WEEK_CHOICES.map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, n, " weeks"))
+    ))), !st.calendarId && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 10 } }, "A separate calendar keeps workouts easy to show, hide or share on their own. It's created on the first export."), calChanged && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: amber, marginBottom: 10 } }, "Events already exported to the previous calendar stay there. Switch back and use \u201CRemove exported events\u201D if you want them gone."), calError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, calError), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer", marginBottom: 14 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: !!st.autoSync, disabled: !!busy, onChange: (e) => saveSettings({ autoSync: e.target.checked }) }), "Keep it in sync automatically (after every schedule change, and daily)"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" } }, /* @__PURE__ */ React.createElement("button", { className: "btn-primary", onClick: exportNow, disabled: !!busy }, /* @__PURE__ */ React.createElement(Icon, { path: busy === "sync" ? ICONS.refresh : ICONS.upload, size: 13, color: ink }), busy === "sync" ? "Exporting\u2026" : "Export / replace in Google Calendar"), !confirmRemove ? /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setConfirmRemove(true),
+        disabled: !!busy || !st.calendarId,
+        style: { color: coral, borderColor: coral }
+      },
+      "Remove exported events"
+    ) : /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, padding: "6px 10px", border: `1px solid ${coral}`, borderRadius: 4 } }, "Delete every event this app added to \u201C", st.calendarSummary || "the calendar", "\u201D?", /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        onClick: removeAll,
+        disabled: !!busy,
+        style: { padding: "4px 10px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: coral, color: ink }
+      },
+      busy === "remove" ? "Removing\u2026" : "Delete"
+    ), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setConfirmRemove(false), style: { padding: "4px 10px", fontSize: 12 } }, "Cancel"))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 8, lineHeight: 1.5 } }, "Export replaces this app's events in that window with the current schedule: new sessions are added, changed ones updated, deleted ones removed. Your other events are never touched. Edits made in Google Calendar are overwritten on the next export."), last && (last.ok ? /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, last.trigger === "remove" ? /* @__PURE__ */ React.createElement(React.Fragment, null, "removed ", last.removed, " event", last.removed === 1 ? "" : "s") : /* @__PURE__ */ React.createElement(React.Fragment, null, last.total, " event", last.total === 1 ? "" : "s", " ", fmtCalDate(last.from), "\u2013", fmtCalDate(last.to), " in ", last.calendarSummary || "calendar", ":", " ", "+", last.inserted, " added \xB7 ", last.updated, " updated \xB7 ", last.deleted, " removed \xB7 ", last.unchanged, " unchanged"), " \xB7 ", new Date(last.time).toLocaleString(), last.trigger && last.trigger !== "manual" && last.trigger !== "remove" ? ` (auto: ${last.trigger})` : "") : /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, "Last export failed", last.time ? ` (${new Date(last.time).toLocaleString()})` : "", ": ", last.error))), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), /* @__PURE__ */ React.createElement("div", { style: { borderTop: `1px solid ${line}`, margin: "20px 0 16px" } }), heading(ICONS.download, amber, "Other calendar apps", /* @__PURE__ */ React.createElement("span", { style: { color: dim, fontWeight: 400, fontSize: 12.5 } }, "(Apple Calendar, Outlook, Thunderbird\u2026)")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 } }, "Download an ", /* @__PURE__ */ React.createElement("code", null, ".ics"), " file to import once. Importing a newer file into Apple Calendar or Outlook updates the same events instead of duplicating them. Or subscribe to a link so the app refreshes it by itself."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 14 } }, /* @__PURE__ */ React.createElement("a", { className: "btn-ghost", href: icsHref, download: true, style: { textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 6 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.download, size: 13, color: paper }), " Download .ics"), !feedUrl && /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setFeed(true), disabled: !!busy }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 13, color: paper }), " ", busy === "feed" ? "Creating\u2026" : "Create subscription link")), feedUrl && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "Subscription link" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("input", { className: "inp", readOnly: true, value: feedUrl, onFocus: (e) => e.target.select(), style: { flex: "1 1 260px", fontSize: 12 } }), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        style: { padding: "6px 12px", fontSize: 12 },
+        onClick: async () => {
+          try {
+            await navigator.clipboard.writeText(feedUrl);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          } catch {
+          }
+        }
+      },
+      copied ? "Copied" : "Copy"
+    ), /* @__PURE__ */ React.createElement("a", { className: "btn-ghost", href: feedUrl.replace(/^https?:/, "webcal:"), style: { padding: "6px 12px", fontSize: 12, textDecoration: "none" } }, "Open in calendar app"))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6, lineHeight: 1.5 } }, "Anyone with this link can read your training schedule (nothing else), without logging in \u2014 calendar apps can't. It only works for devices that can reach this server (same network or tailnet). Google Calendar's \u201CFrom URL\u201D fetches from Google's servers, so use the Google export above instead."), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 10, marginTop: 10 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setFeed(true), disabled: !!busy, style: { padding: "6px 12px", fontSize: 12 } }, "New link (old one stops working)"), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setFeed(false), disabled: !!busy, style: { padding: "6px 12px", fontSize: 12, color: coral, borderColor: coral } }, "Turn off"))));
   }
   const UPDATE_STALE_MS = 2 * 60 * 1e3;
   function UpdateCard() {
@@ -3084,6 +3269,8 @@
       ongoing: true,
       notes: "",
       date: toLocalISODate(/* @__PURE__ */ new Date()),
+      startTime: "",
+      // "" = not specified
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
       taperEnabled: true,
       taperDays: String(DEFAULT_TAPER_DAYS),
@@ -3114,7 +3301,8 @@
       zone: form.zone,
       durationMin: parseInt(form.durationMin) || 0,
       notes: form.notes,
-      sourceActivity: form.sourceActivity
+      sourceActivity: form.sourceActivity,
+      startTime: normalizeStartTime(form.startTime)
     };
     if (form.kind === "race") {
       return {
@@ -3143,7 +3331,8 @@
       zone: s.zone,
       durationMin: String(s.durationMin),
       notes: s.notes || "",
-      sourceActivity: s.sourceActivity || null
+      sourceActivity: s.sourceActivity || null,
+      startTime: normalizeStartTime(s.startTime) || ""
     };
     if (s.kind === "race") {
       return {
@@ -3168,8 +3357,23 @@
     };
   }
   function scheduleEntryLabel(s) {
-    if (s.kind === "race") return s.notes || `${s.activityType} race`;
-    return `${s.activityType} Z${s.zone} \xB7 ${s.durationMin} min${s.notes ? ` \xB7 ${s.notes}` : ""}`;
+    const at = s.startTime ? `${fmtStartTime(s.startTime)} \xB7 ` : "";
+    if (s.kind === "race") return at + (s.notes || `${s.activityType} race`);
+    return `${at}${s.activityType} Z${s.zone} \xB7 ${s.durationMin} min${s.notes ? ` \xB7 ${s.notes}` : ""}`;
+  }
+  function normalizeStartTime(v) {
+    const m = typeof v === "string" ? v.trim().match(/^(\d{1,2}):(\d{2})/) : null;
+    if (!m || +m[1] > 23 || +m[2] > 59) return null;
+    return `${m[1].padStart(2, "0")}:${m[2]}`;
+  }
+  function fmtStartTime(t) {
+    if (!t) return "";
+    const [h, m] = t.split(":").map(Number);
+    return new Date(2e3, 0, 1, h, m).toLocaleTimeString(void 0, { hour: "numeric", minute: "2-digit" });
+  }
+  function byStartTime(a, b) {
+    if (!a.startTime || !b.startTime) return a.startTime ? -1 : b.startTime ? 1 : 0;
+    return a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0;
   }
   function ScheduleEntryEditor({
     initialForm,
@@ -3306,7 +3510,26 @@
         onChange: (e) => setForm((f) => ({ ...f, endDate: e.target.value })),
         style: { opacity: form.ongoing && !requireEndDate ? 0.5 : 1 }
       }
-    ))), !requireEndDate && /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
+    ))), !requireEndDate && /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Start time" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "time",
+        value: form.startTime || "",
+        "aria-label": "Start time",
+        onChange: (e) => setForm((f) => ({ ...f, startTime: e.target.value })),
+        style: { width: 150 }
+      }
+    ), form.startTime ? /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        className: "btn-ghost",
+        onClick: () => setForm((f) => ({ ...f, startTime: "" })),
+        style: { padding: "6px 10px", fontSize: 12 }
+      },
+      "Clear (not specified)"
+    ) : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Not specified \u2014 exported to calendars as an all-day event")))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -3340,6 +3563,7 @@
     const [editor, setEditor] = useState(null);
     const [confirmDelete, setConfirmDelete] = useState(null);
     const [listView, setListView] = useState(null);
+    const [showCalendarExport, setShowCalendarExport] = useState(false);
     const [editingMatchDay, setEditingMatchDay] = useState(null);
     const [calView, setCalViewState] = useState(() => {
       try {
@@ -3402,6 +3626,7 @@
       const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
       const raceToday = races.find((r) => r.raceDate === key);
       const carbLoad = getCarbLoadState(schedule, key);
+      sessions.sort(byStartTime);
       const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
       const dayActuals = actualsByDate[key] || [];
       const { pairs, extras } = matchDayActivities(plannedItems, dayActuals, matchOverrides[key]);
@@ -3459,6 +3684,16 @@
       " All sessions & races (",
       schedule.length,
       ")"
+    ), !embedded && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        className: "btn-ghost",
+        onClick: () => setShowCalendarExport(true),
+        title: "Export to Google Calendar or another calendar app",
+        style: { padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }
+      },
+      /* @__PURE__ */ React.createElement(Icon, { path: ICONS.upload, size: 13, color: cyan }),
+      " Export to calendar"
     )), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 16, marginBottom: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" } }, /* @__PURE__ */ React.createElement(
       "input",
       {
@@ -3544,7 +3779,7 @@
               "div",
               {
                 onClick,
-                title: `Race: ${planned.notes || planned.activityType} \xB7 ${planned.durationMin}min${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
+                title: `Race: ${planned.notes || planned.activityType}${planned.startTime ? ` \xB7 starts ${fmtStartTime(planned.startTime)}` : ""} \xB7 ${planned.durationMin}min${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
                 style: {
                   cursor: "pointer",
                   background: gold,
@@ -3561,7 +3796,7 @@
                 }
               },
               /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 9, color: ink }),
-              /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.notes || planned.activityType),
+              /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.notes || planned.activityType),
               /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, "\u{1F3C6}"),
               isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink })
             );
@@ -3570,7 +3805,7 @@
             "div",
             {
               onClick,
-              title: `${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${day.taper ? " \xB7 tapered" : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
+              title: `${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${day.taper ? " \xB7 tapered" : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
               style: {
                 cursor: "pointer",
                 background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -3587,7 +3822,7 @@
                 overflow: "hidden"
               }
             },
-            /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
+            /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[planned.activityType] || "\u{1F3AF}"),
             isPreloadWorthy(planned) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
             isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink })
@@ -3731,7 +3966,7 @@
         "\xD7"
       )), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12, color: dim, marginBottom: 16, lineHeight: 1.5 } }, 'Correct which logged activity matches each planned session, if the automatic guess got it wrong \u2014 or pick more than one to group several activities into one match (e.g. a "Triathlon" race entry that actually shows up on Strava as a separate swim, bike, and run).'), day.pairs.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 16 } }, "Nothing scheduled this day."), day.pairs.map(({ planned, actual }, i) => {
         const pk = plannedMatchKey(planned);
-        const label = planned.isRace ? `Race: ${planned.notes || planned.activityType}` : `${planned.activityType} Z${planned.zone} \xB7 ${planned.durationMin}m${planned.notes ? ` \xB7 ${planned.notes}` : ""}`;
+        const label = planned.isRace ? `Race: ${planned.notes || planned.activityType}` : `${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} Z${planned.zone} \xB7 ${planned.durationMin}m${planned.notes ? ` \xB7 ${planned.notes}` : ""}`;
         const hasOverride = Object.prototype.hasOwnProperty.call(dayOverrides, pk);
         const overrideValue = dayOverrides[pk];
         const mode = !hasOverride ? "auto" : overrideValue === null ? "none" : "custom";
@@ -3779,7 +4014,7 @@
           }
         ), a.activityType, " \xB7 ", a.durationMin, "m \xB7 ", a.name)))), mode === "auto" && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 10.5, color: dim, marginTop: 4 } }, "Auto-detected", actualNames.length ? ` \u2014 matched to "${actualNames.join('", "')}"` : " \u2014 no match found"));
       }), day.dayActuals.length === 0 && day.pairs.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim } }, "No Strava/intervals.icu activities synced for this day.")));
-    })(), listView && /* @__PURE__ */ React.createElement(
+    })(), showCalendarExport && /* @__PURE__ */ React.createElement(Modal, { title: "Export to calendar", onClose: () => setShowCalendarExport(false), icon: ICONS.calendar, maxWidth: 720 }, /* @__PURE__ */ React.createElement(CalendarExportCard, null)), listView && /* @__PURE__ */ React.createElement(
       Modal,
       {
         title: "All sessions & races",
@@ -3846,7 +4081,7 @@
   function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
     if (!entries.length) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, empty);
     const iconBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim };
-    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.startTime && /* @__PURE__ */ React.createElement(React.Fragment, null, fmtStartTime(s.startTime), " \xB7 "), s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
   }
   const DESIGNER_QUANT_STEPS = [0, 5, 10, 15, 30];
   const DESIGNER_WEEK_COUNTS = [8, 12, 16, 26, 52];

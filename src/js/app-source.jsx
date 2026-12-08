@@ -433,6 +433,7 @@ function getActivityLibrary(stravaData, intervalsData) {
         rawType: a.type,
         activityType: mapToActivityType(a.type),
         durationMin,
+        startTime: /^\d{2}:\d{2}/.test((a.start_date_local || "").slice(11, 16)) ? a.start_date_local.slice(11, 16) : null,
         kcal: Math.round(kcal),
         intensityFactor: IF,
         zone: nearestZone(IF),
@@ -497,7 +498,7 @@ function plannedOccurrence(s, date) {
   return {
     key: `${s.id}@${date}`, id: s.id, date, recurring: s.kind !== "single",
     activityType: s.activityType, zone: s.zone, durationMin: s.durationMin || 0,
-    notes: s.notes || "", source: s.source || null, entry: s,
+    startTime: s.startTime || null, notes: s.notes || "", source: s.source || null, entry: s,
   };
 }
 // Every non-race session occurrence dated fromKey..toKey (inclusive), sorted.
@@ -527,7 +528,7 @@ function actualOccurrences(activityLibrary, fromKey, toKey) {
     .filter((a) => a.date >= fromKey && a.date <= toKey)
     .map((a) => ({
       key: a.key, date: a.date, actual: true, activityType: a.activityType, zone: a.zone,
-      durationMin: a.durationMin, notes: a.name, activity: a,
+      durationMin: a.durationMin, startTime: a.startTime || null, notes: a.name, activity: a,
     }))
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
@@ -550,6 +551,7 @@ function singleFromOccurrence(o, date, durationMin) {
     id: newScheduleId(), kind: "single", activityType: o.activityType, zone: o.zone,
     durationMin, date, notes: o.notes || "",
   };
+  if (o.startTime) e.startTime = o.startTime;
   if (o.actual) {
     const a = o.activity;
     e.sourceActivity = { key: a.key, date: a.date, name: a.name, durationMin: a.durationMin, kcal: a.kcal, intensityFactor: a.intensityFactor };
@@ -557,6 +559,10 @@ function singleFromOccurrence(o, date, durationMin) {
     if (o.entry.sourceActivity) e.sourceActivity = o.entry.sourceActivity;
     if (o.entry.fuel) e.fuel = o.entry.fuel;
     if (o.entry.key === true) e.key = true;
+    // Brick links survive splits and copies: the copy answers to the same
+    // link id as its original, and keeps following what the original followed.
+    e.linkId = sessionLinkId(o.entry);
+    if (o.entry.followsId) e.followsId = o.entry.followsId;
   }
   return e;
 }
@@ -651,6 +657,8 @@ function expandRepeatingToSingles(entry) {
     if (!entry.daysOfWeek.includes(weekdayOfKey(k))) continue;
     const e = { id: newScheduleId(), kind: "single", activityType: entry.activityType, zone: entry.zone,
       durationMin: entry.durationMin, date: k, notes: entry.notes || "" };
+    if (entry.startTime) e.startTime = entry.startTime;
+    if (entry.followsId) e.followsId = entry.followsId;
     if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
     out.push(e);
   }
@@ -1356,6 +1364,8 @@ function App() {
   // Recurring: { id, kind: "recurring", activityType, zone, durationMin, daysOfWeek, startDate, endDate, notes }
   // Single:    { id, kind: "single", activityType, zone, durationMin, date, notes } — one-off, non-repeating
   // Race:      { id, kind: "race", activityType, zone, durationMin, raceDate, taperDays, carbLoadDays, notes }
+  // Any kind may carry startTime: "HH:MM" (local wall clock). Absent/null = not specified (the default):
+  // calendar export then makes it an all-day event.
   const [csvPreview, setCsvPreview] = useState(null);
   const [colMap, setColMap] = useState({ date: "", calories: "", protein: "", carbs: "", fat: "" });
   const [intervalsData, setIntervalsData] = useState({ activities: [], wellness: [], syncedDates: [] });
@@ -2479,6 +2489,7 @@ function App() {
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         .spin { animation: spin 1s linear infinite; }
         .cal-chip-emoji { display: none; }
+        .cal-chip-time { font-weight: 700; opacity: 0.8; }
         @media (max-width: 700px) {
           .cal-chip-text { display: none; }
           .cal-chip-emoji { display: inline; }
@@ -3104,11 +3115,278 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
           imCal={imCal} imCalibrating={imCalibrating} imCalError={imCalError} onRecalibrate={onRecalibrate} />
       ) },
 
+    { id: "calendar-export", title: "Calendar export", icon: ICONS.calendar,
+      keywords: "google calendar ics ical export sync apple outlook subscribe feed webcal workouts start time",
+      content: <CalendarExportCard /> },
+
     { id: "update", title: "App update", icon: ICONS.download,
       keywords: "update upgrade git pull docker rebuild version",
       content: <UpdateCard /> },
   ];
-  return <PanelList storageKey="setup" panels={panels} placeholder="Search setup (strava, protein, goal…)" />;
+  return <PanelList storageKey="setup" panels={panels} placeholder="Search setup (strava, protein, calendar…)" />;
+}
+
+// ---------- calendar export ----------
+// Planned sessions and races out to a calendar app. Google Calendar is
+// pushed through its API by server.py (export = replace: the app's events in
+// the window are made to match the schedule; events it didn't create are
+// never touched). Every other app gets an .ics download or a subscription
+// feed URL. Sessions with a start time become timed events, ones without
+// (the default) all-day events. Self-contained like UpdateCard, so the same
+// card shows in Setup and in the Schedule tab's "Calendar" pop-up.
+const CAL_WEEK_CHOICES = [4, 8, 12, 16, 26, 52];
+const GCAL_NEW_CALENDAR_NAME = "Training (Energy Balance)";
+function browserTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch { return null; }
+}
+function calendarTzPayload() {
+  return { timeZone: browserTimeZone(), tzOffsetMin: -new Date().getTimezoneOffset() };
+}
+async function postJson(url, body) {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  let data = {};
+  try { data = await res.json(); } catch { /* empty body */ }
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+  return data;
+}
+function fmtCalDate(key) {
+  return new Date(key + "T00:00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function CalendarExportCard() {
+  const [info, setInfo] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [calendars, setCalendars] = useState(null);
+  const [calError, setCalError] = useState(null);
+  const [busy, setBusy] = useState(null); // "sync" | "remove" | "feed" | "disconnect" | "settings" | null
+  const [error, setError] = useState(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [calChanged, setCalChanged] = useState(false);
+
+  async function load() {
+    try {
+      const res = await fetch("/api/gcal/status");
+      if (!res.ok) throw new Error();
+      setInfo(await res.json());
+      setLoadError(null);
+    } catch {
+      setLoadError("Can't reach the local server.");
+    }
+  }
+  async function loadCalendars() {
+    setCalError(null);
+    try {
+      const res = await fetch("/api/gcal/calendars");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Could not list calendars (${res.status}).`);
+      setCalendars(data.calendars);
+    } catch (e) {
+      setCalError(e.message);
+      setCalendars([]);
+    }
+  }
+  useEffect(() => { load(); }, []);
+  useEffect(() => { if (info?.connected && calendars === null) loadCalendars(); }, [info?.connected]);
+
+  async function run(kind, fn) {
+    setBusy(kind);
+    setError(null);
+    try { await fn(); } catch (e) { setError(e.message || "Something went wrong."); } finally { setBusy(null); }
+  }
+  const saveSettings = (patch) => run("settings", async () => {
+    const data = await postJson("/api/gcal/settings", { ...patch, ...calendarTzPayload() });
+    setInfo((i) => ({ ...i, settings: data.settings }));
+  });
+  const exportNow = () => run("sync", async () => {
+    const hadCalendar = !!info.settings.calendarId;
+    try {
+      const data = await postJson("/api/gcal/sync", calendarTzPayload());
+      setInfo((i) => ({ ...i, settings: data.settings, last: data.last }));
+      setCalChanged(false);
+      if (!hadCalendar) loadCalendars(); // the dedicated calendar was just created
+    } finally {
+      load();
+    }
+  });
+  const removeAll = () => run("remove", async () => {
+    await postJson("/api/gcal/remove");
+    setConfirmRemove(false);
+    await load();
+  });
+  const disconnect = () => run("disconnect", async () => {
+    await postJson("/api/gcal/disconnect");
+    setCalendars(null);
+    await load();
+  });
+  const setFeed = (enabled) => run("feed", async () => {
+    const data = await postJson("/api/calendar/feed", { enabled });
+    setInfo((i) => ({ ...i, feedPath: data.feedPath }));
+  });
+
+  if (loadError) return <div style={{ fontSize: 12.5, color: coral }}>{loadError}</div>;
+  if (!info) return <div style={{ fontSize: 12.5, color: dim }}>Checking…</div>;
+
+  const st = info.settings || {};
+  const last = info.last;
+  const isLocal = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+  const port = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+  const feedUrl = info.feedPath ? `${window.location.origin}${info.feedPath}` : null;
+  const icsHref = `/api/calendar/export.ics?tz=${encodeURIComponent(browserTimeZone() || "")}`;
+  const calOptions = calendars || [];
+  const selectedKnown = !st.calendarId || calOptions.some((c) => c.id === st.calendarId);
+  const heading = (icon, color, text, extra) => (
+    <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 6, display: "flex", alignItems: "center", gap: 7 }}>
+      <Icon path={icon} size={15} color={color} /> {text} {extra}
+    </div>
+  );
+
+  return (
+    <div>
+      <div style={{ fontSize: 12.5, color: dim, marginBottom: 16, lineHeight: 1.5 }}>
+        Sends planned sessions and races to your calendar, from a week ago to {st.weeksAhead || 12} weeks ahead.
+        Sessions with a start time become timed events; ones without (start time not specified) become all-day events.
+        Set a start time when adding or editing a session.
+      </div>
+
+      {heading(ICONS.calendar, cyan, "Google Calendar")}
+      {!info.configured ? (
+        <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.6 }}>
+          Not configured. One-time setup:
+          <ol style={{ margin: "6px 0 0", paddingLeft: 20 }}>
+            <li>In the <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com" target="_blank" rel="noreferrer" style={{ color: cyan }}>Google Cloud console</a>, create a project and enable the Google Calendar API.</li>
+            <li>Set up the OAuth consent screen (External) and add your Google account as a test user.</li>
+            <li>Create an OAuth client ID of type <b>Web application</b> with the redirect URI <code>http://localhost:{port}/gcal/callback</code>.</li>
+            <li>Put its ID and secret in <code>config.json</code> as <code>google_client_id</code> / <code>google_client_secret</code> and restart the server.</li>
+          </ol>
+        </div>
+      ) : !info.connected ? (
+        isLocal ? (
+          <a className="btn-primary" href="/gcal/login" style={{ textDecoration: "none", width: "fit-content" }}>
+            <Icon path={ICONS.link} size={13} color={ink} /> Connect Google Calendar
+          </a>
+        ) : (
+          <div style={{ fontSize: 12.5, color: dim, lineHeight: 1.5 }}>
+            Connect from <code>http://localhost:{port}/</code> on the computer running <code>server.py</code> — Google only allows
+            that address for this kind of app. Every device shares the connection once it's made.
+          </div>
+        )
+      ) : (
+        <>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginBottom: 14 }}>
+            <Icon path={ICONS.check} size={15} color={mint} />
+            <span>Connected{info.email ? ` as ${info.email}` : ""}</span>
+            <button className="btn-ghost" onClick={disconnect} disabled={!!busy} style={{ marginLeft: "auto", padding: "5px 10px", fontSize: 12 }}>
+              {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}
+            </button>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(220px, 100%), 1fr))", gap: 14, marginBottom: 12 }}>
+            <Field label="Calendar">
+              <select className="inp" value={st.calendarId || ""} disabled={!!busy}
+                onChange={(e) => {
+                  const c = calOptions.find((x) => x.id === e.target.value);
+                  setCalChanged(!!last && last.ok);
+                  saveSettings({ calendarId: e.target.value || null, calendarSummary: c ? c.summary : null });
+                }}>
+                <option value="">{`New calendar: “${GCAL_NEW_CALENDAR_NAME}”`}</option>
+                {!selectedKnown && <option value={st.calendarId}>{st.calendarSummary || st.calendarId}</option>}
+                {calOptions.map((c) => <option key={c.id} value={c.id}>{c.summary}{c.primary ? " (primary)" : ""}</option>)}
+              </select>
+            </Field>
+            <Field label="Export ahead">
+              <select className="inp" value={st.weeksAhead || 12} disabled={!!busy}
+                onChange={(e) => saveSettings({ weeksAhead: parseInt(e.target.value) })}>
+                {CAL_WEEK_CHOICES.map((n) => <option key={n} value={n}>{n} weeks</option>)}
+              </select>
+            </Field>
+          </div>
+          {!st.calendarId && <div style={{ fontSize: 11.5, color: dim, marginBottom: 10 }}>A separate calendar keeps workouts easy to show, hide or share on their own. It's created on the first export.</div>}
+          {calChanged && <div style={{ fontSize: 11.5, color: amber, marginBottom: 10 }}>Events already exported to the previous calendar stay there. Switch back and use “Remove exported events” if you want them gone.</div>}
+          {calError && <Banner kind="error">{calError}</Banner>}
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer", marginBottom: 14 }}>
+            <input type="checkbox" checked={!!st.autoSync} disabled={!!busy} onChange={(e) => saveSettings({ autoSync: e.target.checked })} />
+            Keep it in sync automatically (after every schedule change, and daily)
+          </label>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <button className="btn-primary" onClick={exportNow} disabled={!!busy}>
+              <Icon path={busy === "sync" ? ICONS.refresh : ICONS.upload} size={13} color={ink} />
+              {busy === "sync" ? "Exporting…" : "Export / replace in Google Calendar"}
+            </button>
+            {!confirmRemove ? (
+              <button className="btn-ghost" onClick={() => setConfirmRemove(true)} disabled={!!busy || !st.calendarId}
+                style={{ color: coral, borderColor: coral }}>Remove exported events</button>
+            ) : (
+              <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, padding: "6px 10px", border: `1px solid ${coral}`, borderRadius: 4 }}>
+                Delete every event this app added to “{st.calendarSummary || "the calendar"}”?
+                <button onClick={removeAll} disabled={!!busy}
+                  style={{ padding: "4px 10px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: coral, color: ink }}>
+                  {busy === "remove" ? "Removing…" : "Delete"}
+                </button>
+                <button className="btn-ghost" onClick={() => setConfirmRemove(false)} style={{ padding: "4px 10px", fontSize: 12 }}>Cancel</button>
+              </span>
+            )}
+          </div>
+          <div style={{ fontSize: 11.5, color: dim, marginTop: 8, lineHeight: 1.5 }}>
+            Export replaces this app's events in that window with the current schedule: new sessions are added, changed ones
+            updated, deleted ones removed. Your other events are never touched. Edits made in Google Calendar are overwritten
+            on the next export.
+          </div>
+          {last && (last.ok ? (
+            <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>
+              {last.trigger === "remove"
+                ? <>removed {last.removed} event{last.removed === 1 ? "" : "s"}</>
+                : <>{last.total} event{last.total === 1 ? "" : "s"} {fmtCalDate(last.from)}–{fmtCalDate(last.to)} in {last.calendarSummary || "calendar"}:
+                  {" "}+{last.inserted} added · {last.updated} updated · {last.deleted} removed · {last.unchanged} unchanged</>}
+              {" · "}{new Date(last.time).toLocaleString()}{last.trigger && last.trigger !== "manual" && last.trigger !== "remove" ? ` (auto: ${last.trigger})` : ""}
+            </div>
+          ) : (
+            <Banner kind="error">Last export failed{last.time ? ` (${new Date(last.time).toLocaleString()})` : ""}: {last.error}</Banner>
+          ))}
+        </>
+      )}
+      {error && <Banner kind="error">{error}</Banner>}
+
+      <div style={{ borderTop: `1px solid ${line}`, margin: "20px 0 16px" }} />
+      {heading(ICONS.download, amber, "Other calendar apps", <span style={{ color: dim, fontWeight: 400, fontSize: 12.5 }}>(Apple Calendar, Outlook, Thunderbird…)</span>)}
+      <div style={{ fontSize: 12.5, color: dim, marginBottom: 12, lineHeight: 1.5 }}>
+        Download an <code>.ics</code> file to import once. Importing a newer file into Apple Calendar or Outlook updates the
+        same events instead of duplicating them. Or subscribe to a link so the app refreshes it by itself.
+      </div>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 14 }}>
+        <a className="btn-ghost" href={icsHref} download style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Icon path={ICONS.download} size={13} color={paper} /> Download .ics
+        </a>
+        {!feedUrl && (
+          <button className="btn-ghost" onClick={() => setFeed(true)} disabled={!!busy}>
+            <Icon path={ICONS.link} size={13} color={paper} /> {busy === "feed" ? "Creating…" : "Create subscription link"}
+          </button>
+        )}
+      </div>
+      {feedUrl && (
+        <>
+          <Field label="Subscription link">
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <input className="inp" readOnly value={feedUrl} onFocus={(e) => e.target.select()} style={{ flex: "1 1 260px", fontSize: 12 }} />
+              <button className="btn-ghost" style={{ padding: "6px 12px", fontSize: 12 }}
+                onClick={async () => { try { await navigator.clipboard.writeText(feedUrl); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* select + copy by hand */ } }}>
+                {copied ? "Copied" : "Copy"}
+              </button>
+              <a className="btn-ghost" href={feedUrl.replace(/^https?:/, "webcal:")} style={{ padding: "6px 12px", fontSize: 12, textDecoration: "none" }}>Open in calendar app</a>
+            </div>
+          </Field>
+          <div style={{ fontSize: 11.5, color: dim, marginTop: 6, lineHeight: 1.5 }}>
+            Anyone with this link can read your training schedule (nothing else), without logging in — calendar apps can't.
+            It only works for devices that can reach this server (same network or tailnet). Google Calendar's “From URL” fetches
+            from Google's servers, so use the Google export above instead.
+          </div>
+          <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+            <button className="btn-ghost" onClick={() => setFeed(true)} disabled={!!busy} style={{ padding: "6px 12px", fontSize: 12 }}>New link (old one stops working)</button>
+            <button className="btn-ghost" onClick={() => setFeed(false)} disabled={!!busy} style={{ padding: "6px 12px", fontSize: 12, color: coral, borderColor: coral }}>Turn off</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 // "Update" button: asks the host to pull origin/main and re-run docker
@@ -4154,6 +4432,8 @@ function emptyScheduleForm() {
     ongoing: true,
     notes: "",
     date: toLocalISODate(new Date()),
+    startTime: "", // "" = not specified
+    followsId: "", // "" = own start time; else the link id of the session this one starts right after
     raceDate: toLocalISODate(new Date()),
     taperEnabled: true,
     taperDays: String(DEFAULT_TAPER_DAYS),
@@ -4185,7 +4465,9 @@ function scheduleEntryFromForm(form) {
     durationMin: parseInt(form.durationMin) || 0,
     notes: form.notes,
     sourceActivity: form.sourceActivity,
+    startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime),
   };
+  if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
   if (form.kind === "race") {
     return { kind: "race", ...base, raceDate: form.raceDate,
       taperDays: form.taperEnabled ? Math.max(1, parseInt(form.taperDays) || DEFAULT_TAPER_DAYS) : 0,
@@ -4198,7 +4480,8 @@ function scheduleEntryFromForm(form) {
 }
 function scheduleFormFromEntry(s) {
   const common = { ...emptyScheduleForm(), activityType: normalizeActivityType(s.activityType), zone: s.zone, durationMin: String(s.durationMin),
-    notes: s.notes || "", sourceActivity: s.sourceActivity || null };
+    notes: s.notes || "", sourceActivity: s.sourceActivity || null, startTime: normalizeStartTime(s.startTime) || "",
+    followsId: s.kind !== "race" && s.followsId ? s.followsId : "" };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
       taperEnabled: (s.taperDays ?? DEFAULT_TAPER_DAYS) > 0, taperDays: String(s.taperDays || DEFAULT_TAPER_DAYS),
@@ -4209,8 +4492,111 @@ function scheduleFormFromEntry(s) {
     ongoing: !s.endDate, skipDates: s.skipDates || [] };
 }
 function scheduleEntryLabel(s) {
-  if (s.kind === "race") return s.notes || `${s.activityType} race`;
-  return `${s.activityType} Z${s.zone} · ${s.durationMin} min${s.notes ? ` · ${s.notes}` : ""}`;
+  const at = s.startTime ? `${fmtStartTime(s.startTime)} · ` : "";
+  if (s.kind === "race") return at + (s.notes || `${s.activityType} race`);
+  return `${at}${s.activityType} Z${s.zone} · ${s.durationMin} min${s.notes ? ` · ${s.notes}` : ""}`;
+}
+// Optional planned start time: "HH:MM" or null ("not specified").
+function normalizeStartTime(v) {
+  const m = typeof v === "string" ? v.trim().match(/^(\d{1,2}):(\d{2})/) : null;
+  if (!m || +m[1] > 23 || +m[2] > 59) return null;
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
+}
+// Locale display ("6:30 AM" / "06:30"); null-safe.
+function fmtStartTime(t) {
+  if (!t) return "";
+  const [h, m] = t.split(":").map(Number);
+  return new Date(2000, 0, 1, h, m).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+// Sessions within a day in start-time order; untimed ones keep their order, after the timed ones.
+function byStartTime(a, b) {
+  if (!a.startTime || !b.startTime) return a.startTime ? -1 : b.startTime ? 1 : 0;
+  return a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0;
+}
+// ---------- brick sessions ----------
+// A session with `followsId` starts right when another session on the same
+// date ends (bike → run brick, swim → bike, …). followsId holds that
+// session's *link id*: its own id, or for a designer copy/split the id of the
+// entry it was copied from (`linkId`), so a copied brick block stays linked
+// on its new dates. The start is resolved per date: the predecessor's start
+// + duration, chained. If the predecessor isn't on that date (deleted,
+// skipped), the session falls back to its own start time (normally none).
+function sessionLinkId(s) { return (s && (s.linkId || s.id)) || null; }
+function addMinutesToTime(t, min) {
+  const [h, m] = t.split(":").map(Number);
+  const total = h * 60 + m + Math.round(min || 0);
+  if (total >= 24 * 60) return null; // past midnight: no sensible same-day time
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+// One date's sessions in display order (timed by start, untimed after, each
+// brick follower right after the session it follows), as copies with
+// startTime set to the resolved start and `after` set to the session they
+// follow (null if none / not on this date).
+function orderDaySessions(sessions) {
+  const byLink = new Map();
+  for (const x of sessions) if (!byLink.has(sessionLinkId(x))) byLink.set(sessionLinkId(x), x);
+  const prevOf = (x) => {
+    const p = x.followsId ? byLink.get(x.followsId) : null;
+    return p && p !== x ? p : null;
+  };
+  const memo = new Map();
+  function start(x, seen = new Set()) {
+    if (memo.has(x)) return memo.get(x);
+    const p = prevOf(x);
+    let t = x.startTime || null;
+    if (p && !seen.has(x)) {
+      seen.add(x);
+      const ps = start(p, seen);
+      t = ps ? addMinutesToTime(ps, p.durationMin) : null;
+    }
+    memo.set(x, t);
+    return t;
+  }
+  const out = [];
+  const placed = new Set();
+  function place(x) {
+    if (placed.has(x)) return;
+    placed.add(x);
+    out.push({ ...x, startTime: start(x), after: prevOf(x) });
+    sessions.filter((y) => prevOf(y) === x).forEach(place);
+  }
+  const roots = sessions.filter((x) => !prevOf(x) || placed.has(prevOf(x)))
+    .map((x) => ({ ...x, startTime: start(x), _x: x })).sort(byStartTime).map((r) => r._x);
+  roots.forEach(place);
+  sessions.forEach(place); // anything left (a follow cycle) still shows
+  return out;
+}
+function shortSessionLabel(s) {
+  return `${s.activityType} Z${s.zone} · ${s.durationMin}m${s.notes ? ` · ${s.notes}` : ""}`;
+}
+// Candidates for "starts right after" in the editor: other non-race sessions
+// on the form's date (single) or sharing a weekday with it (recurring),
+// excluding anything that already follows this entry (no cycles).
+function brickCandidates(schedule, form, selfId) {
+  const selfLink = selfId ? sessionLinkId(schedule.find((x) => x.id === selfId)) : null;
+  const leadsToSelf = (x) => {
+    const seen = new Set();
+    let cur = x;
+    while (cur && cur.followsId && !seen.has(cur)) {
+      if (selfLink && cur.followsId === selfLink) return true;
+      seen.add(cur);
+      cur = schedule.find((y) => sessionLinkId(y) === cur.followsId && y.kind !== "race");
+    }
+    return false;
+  };
+  const days = form.kind === "single" ? [weekdayOfKey(form.date)] : form.daysOfWeek;
+  const out = [];
+  const seenLinks = new Set();
+  for (const x of schedule) {
+    if (x.kind === "race" || x.id === selfId || (selfLink && sessionLinkId(x) === selfLink)) continue;
+    const ok = form.kind === "single"
+      ? (x.kind === "single" ? x.date === form.date : getScheduledSessionsForDate([x], form.date).length > 0)
+      : x.kind !== "single" && (x.daysOfWeek || []).some((d) => days.includes(d));
+    if (!ok || leadsToSelf(x) || seenLinks.has(sessionLinkId(x))) continue;
+    seenLinks.add(sessionLinkId(x));
+    out.push(x);
+  }
+  return out;
 }
 
 // Add/edit form for one schedule entry (recurring session, single session or
@@ -4220,7 +4606,8 @@ function scheduleEntryLabel(s) {
 // allowedKinds={["recurring"]} and requireEndDate (a bounded range, expanded
 // into single sessions). Editing an existing recurring entry still works here.
 function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onCancel, onDelete,
-  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0 }) {
+  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0,
+  schedule = [], editingId = null }) {
   const [form, setForm] = useState(initialForm);
   const [error, setError] = useState(null);
   function applySourceActivity(key) {
@@ -4405,6 +4792,53 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
         )}
 
         <div style={{ marginTop: 14 }}>
+          <Field label="Start time">
+            {form.kind !== "race" && (() => {
+              const cands = brickCandidates(schedule, form, editingId);
+              const current = form.followsId ? schedule.find((x) => sessionLinkId(x) === form.followsId) : null;
+              const list = current && !cands.includes(current) ? [current, ...cands] : cands;
+              if (!list.length && !form.followsId) return null;
+              return (
+                <div style={{ display: "flex", gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
+                  <button type="button" onClick={() => setForm((f) => ({ ...f, followsId: "" }))}
+                    className={`subtab ${!form.followsId ? "active" : ""}`} style={{ padding: "6px 11px", fontSize: 12 }}>At a set time</button>
+                  <button type="button" onClick={() => setForm((f) => ({ ...f, followsId: f.followsId || sessionLinkId(list[0]) || "" }))}
+                    disabled={!list.length}
+                    className={`subtab ${form.followsId ? "active" : ""}`} style={{ padding: "6px 11px", fontSize: 12 }}>Right after another session (brick)</button>
+                  {form.followsId && (
+                    <select className="inp" value={form.followsId} aria-label="Starts right after"
+                      onChange={(e) => setForm((f) => ({ ...f, followsId: e.target.value }))} style={{ marginTop: 6 }}>
+                      {!current && <option value={form.followsId}>(that session is no longer on the schedule)</option>}
+                      {list.map((x) => (
+                        <option key={x.id} value={sessionLinkId(x)}>
+                          {x.startTime ? `${fmtStartTime(x.startTime)} · ` : ""}{shortSessionLabel(x)}
+                          {x.kind === "single" ? "" : ` · ${(x.daysOfWeek || []).map((n) => WEEKDAY_LABELS[n]).join("/")}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              );
+            })()}
+            {form.kind !== "race" && form.followsId ? (
+              <div style={{ fontSize: 11.5, color: dim, lineHeight: 1.5 }}>
+                Starts as soon as that session ends, on {form.kind === "single" ? "this date" : "each day both happen"}. Its time
+                follows along if that session moves or changes length; if it's untimed, this one is too.
+              </div>
+            ) : <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <input className="inp" type="time" value={form.startTime || ""} aria-label="Start time"
+                onChange={(e) => setForm((f) => ({ ...f, startTime: e.target.value }))} style={{ width: 150 }} />
+              {form.startTime ? (
+                <button type="button" className="btn-ghost" onClick={() => setForm((f) => ({ ...f, startTime: "" }))}
+                  style={{ padding: "6px 10px", fontSize: 12 }}>Clear (not specified)</button>
+              ) : (
+                <span style={{ fontSize: 11.5, color: dim }}>Not specified — exported to calendars as an all-day event</span>
+              )}
+            </div>}
+          </Field>
+        </div>
+
+        <div style={{ marginTop: 14 }}>
           <Field label="Notes (optional)">
             <input className="inp" value={form.notes} onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))} placeholder={form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals"} />
           </Field>
@@ -4447,6 +4881,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   const [editor, setEditor] = useState(null); // null | { id: string|null, form }
   const [confirmDelete, setConfirmDelete] = useState(null); // null | { planned, dateKey }
   const [listView, setListView] = useState(null); // null | "races" | "single" | "recurring"
+  const [showCalendarExport, setShowCalendarExport] = useState(false);
   const [editingMatchDay, setEditingMatchDay] = useState(null); // date key, or null
   // Calendar view: "month" (default; 4-week grid from the start of this week) or "week"
   // (one week as a vertical list, navigable by weekOffset from this week).
@@ -4519,7 +4954,8 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
     const raceToday = races.find((r) => r.raceDate === key);
     const carbLoad = getCarbLoadState(schedule, key);
-    const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
+    const ordered = orderDaySessions(sessions);
+    const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...ordered] : ordered;
     const dayActuals = actualsByDate[key] || [];
     const { pairs, extras } = matchDayActivities(plannedItems, dayActuals, matchOverrides[key]);
 
@@ -4572,6 +5008,10 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           {!embedded && <button className="btn-ghost" onClick={() => setListView(races.length ? "races" : singles.length ? "single" : "recurring")}
             style={{ padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
             <Icon path={ICONS.database} size={13} color={cyan} /> All sessions &amp; races ({schedule.length})
+          </button>}
+          {!embedded && <button className="btn-ghost" onClick={() => setShowCalendarExport(true)} title="Export to Google Calendar or another calendar app"
+            style={{ padding: "7px 12px", fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
+            <Icon path={ICONS.upload} size={13} color={cyan} /> Export to calendar
           </button>}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 10, flexWrap: "wrap" }}>
@@ -4652,20 +5092,20 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
               const onClick = (e) => { e.stopPropagation(); openEdit(planned.id, day.key); };
               if (planned.isRace) {
                 return (
-                  <div onClick={onClick} title={`Race: ${planned.notes || planned.activityType} · ${planned.durationMin}min${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
+                  <div onClick={onClick} title={`Race: ${planned.notes || planned.activityType}${planned.startTime ? ` · starts ${fmtStartTime(planned.startTime)}` : ""} · ${planned.durationMin}min${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
                     style={{ cursor: "pointer",
                       background: gold, color: ink, borderRadius: 3, padding: "2px 5px", fontSize: 10.5,
                       lineHeight: 1.3, fontWeight: 700, display: "flex", alignItems: "center", gap: 3, overflow: "hidden",
                     }}>
                     <Icon path={ICONS.trophy} size={9} color={ink} />
-                    <span className="cal-chip-text">{planned.notes || planned.activityType}</span>
+                    <span className="cal-chip-text">{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.notes || planned.activityType}</span>
                     <span className="cal-chip-emoji">🏆</span>
                     {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
                   </div>
                 );
               }
               return (
-                <div onClick={onClick} title={`${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${day.taper ? " · tapered" : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
+                <div onClick={onClick} title={`${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} · ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${day.taper ? " · tapered" : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
                   style={{
                     cursor: "pointer",
                     background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -4681,7 +5121,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     opacity: day.taper ? 0.65 : 1,
                     overflow: "hidden",
                   }}>
-                  <span className="cal-chip-text">{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
+                  <span className="cal-chip-text">{planned.after && <span className="cal-chip-time">↳ </span>}{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[planned.activityType] || "🎯"}</span>
                   {isPreloadWorthy(planned) && <Icon path={ICONS.flame} size={9} color={ink} />}
                   {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
@@ -4846,7 +5286,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 const pk = plannedMatchKey(planned);
                 const label = planned.isRace
                   ? `Race: ${planned.notes || planned.activityType}`
-                  : `${planned.activityType} Z${planned.zone} · ${planned.durationMin}m${planned.notes ? ` · ${planned.notes}` : ""}`;
+                  : `${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} Z${planned.zone} · ${planned.durationMin}m${planned.notes ? ` · ${planned.notes}` : ""}`;
                 const hasOverride = Object.prototype.hasOwnProperty.call(dayOverrides, pk);
                 const overrideValue = dayOverrides[pk];
                 const mode = !hasOverride ? "auto" : overrideValue === null ? "none" : "custom";
@@ -4917,6 +5357,12 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
       })()}
 
 
+      {showCalendarExport && (
+        <Modal title="Export to calendar" onClose={() => setShowCalendarExport(false)} icon={ICONS.calendar} maxWidth={720}>
+          <CalendarExportCard />
+        </Modal>
+      )}
+
       {listView && (
         <Modal title="All sessions & races" onClose={() => setListView(null)} icon={ICONS.calendar} scrollKey={listView}
           toolbar={(
@@ -4929,7 +5375,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
               </button>
             </div>
           )}>
-          <ScheduleEntryList
+          <ScheduleEntryList allEntries={schedule}
             entries={listView === "races" ? races : listView === "single" ? singles : recurring}
             empty={listView === "races" ? "No races scheduled." : listView === "single" ? "No single sessions scheduled." : "No recurring sessions."}
             onEdit={(s) => openEdit(s.id)}
@@ -4941,6 +5387,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         <Modal title={editor.id ? "Edit schedule entry" : "Add to schedule"} onClose={() => setEditor(null)}
           icon={editor.form.kind === "race" ? ICONS.trophy : ICONS.calendar} maxWidth={720}>
           <ScheduleEntryEditor initialForm={editor.form} isEdit={!!editor.id} activityLibrary={activityLibrary} weekStart={ws}
+            schedule={schedule} editingId={editor.id}
             onSave={saveEditor} onCancel={() => setEditor(null)}
             onDelete={editor.id ? () => { setConfirmDelete({ planned: { id: editor.id }, dateKey: editor.dateKey }); setEditor(null); } : null} />
         </Modal>
@@ -4986,7 +5433,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   );
 }
 
-function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
+function ScheduleEntryList({ entries, empty, onEdit, onDelete, allEntries = null }) {
   if (!entries.length) return <div style={{ fontSize: 12.5, color: dim }}>{empty}</div>;
   const iconBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim };
   return (
@@ -4998,6 +5445,8 @@ function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
               ? <><b>{s.notes || s.activityType}</b> · {s.activityType} · {ZONES[s.zone - 1].label.split(" · ")[1]} · {s.durationMin}min</>
               : <><b>{s.activityType}</b> · {ZONES[s.zone - 1].label.split(" · ")[1]} · {s.durationMin}min</>}
             <div style={{ color: dim, fontSize: 11, marginTop: 2 }}>
+              {s.followsId && <>right after {(() => { const p = s.kind !== "race" && entries.concat(allEntries || []).find((x) => sessionLinkId(x) === s.followsId); return p ? shortSessionLabel(p) : "a session no longer scheduled"; })()} · </>}
+              {!s.followsId && s.startTime && <>{fmtStartTime(s.startTime)} · </>}
               {s.kind === "race"
                 ? <>{s.raceDate} · {s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper"} · {raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load"}</>
                 : s.kind === "single"
@@ -5655,7 +6104,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
 
       {repeatForm && (
         <Modal title="Add repeating sessions" onClose={() => setRepeatForm(null)} icon={ICONS.calendar} maxWidth={720}>
-          <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary}
+          <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary} schedule={schedule}
             allowedKinds={["recurring"]} requireEndDate saveLabel="Add sessions" weekStart={ws}
             onSave={saveRepeat} onCancel={() => setRepeatForm(null)} onDelete={null} />
         </Modal>

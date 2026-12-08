@@ -36,6 +36,8 @@ index.html    Served as-is from the project root
 | `src/python/expenditure_audit.py` | Measures non-exercise expenditure from intake + weight trend and suggests NEAT settings (Model tuning). CLI + imported by `server.py`. |
 | `src/python/ironman_calibrate.py` | IronMan-mode calibration (stdlib only): session-cost fit, energy-balance fit, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
+| `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
+| `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
 | `src/python/repair_store.py` | One-off recovery tool for a corrupted `secrets/app_store.json` (see Concurrency below). Keep around. |
 | `assets/favicon.ico`, `assets/icon-*.png`, `assets/apple-touch-icon.png`, `assets/logo-header.png`, `configs/manifest.json`, `assets/logo-master.svg` | App icon set + PWA manifest. `logo-master.svg` is the editable source if the mark ever needs to change. |
 
@@ -159,6 +161,40 @@ src/js/app.js` confirms the compiled output is valid JS.
   `macrosfirst-target-tz-offset` for the nightly re-push (`macrosfirst_local_today()`). After writing,
   the server reads `GET /v1/days/{today}` back and reports `todayCheck`; a mismatch (MacrosFirst
   keeping an already-started day's target) shows as a push error in Setup and the dashboard Sync bar.
+
+### Calendar export (Google Calendar first, `.ics` for everything else)
+- **Start times**: any schedule entry (single, recurring, race) may carry `startTime: "HH:MM"` (local wall clock).
+  Absent/null = "not specified", which is the default for new entries and what every older entry has. Set in
+  `ScheduleEntryEditor` (time input + "Clear"); carried by `expandRepeatingToSingles`, designer copies/splits
+  (`singleFromOccurrence`; copying *Actual* weeks takes the synced activity's start time) and plan imports
+  (`startTime` / `time` on a plan session, `schedule_sync.py`). Calendar chips show it and sort timed sessions first,
+  by time. The model ignores it.
+- **Brick sessions**: a non-race entry may carry `followsId` instead of a start time: it starts the moment that
+  session ends, on the same date (chained, e.g. swim → bike → run). `followsId` is the predecessor's *link id*
+  (`linkId || id`); designer splits/copies set `linkId` to the original entry's link id and keep `followsId`, so a
+  copied brick week stays linked on its new dates and a recurring follower still finds a split-out occurrence.
+  Resolved per date by `orderDaySessions` (JS) / `resolve_bricks` (Python): predecessor start + duration; untimed
+  predecessor → untimed; predecessor not on that date → the entry's own `startTime` (normally none); past midnight →
+  untimed; cycles don't hang. The editor's "Right after another session (brick)" lists sessions on that date
+  (single) or sharing a weekday (recurring), minus anything that already follows this one. Chips show `↳`; the
+  calendar export gets the resolved time and a "Brick: starts right after …" line.
+- **Events** (`calendar_export.py`): timed event of `durationMin` if a start time is set, otherwise an all-day event
+  marked free. Summary like `Run Z2 · 45 min · notes`; races `🏆 <name>`. Window: `pastDays` (7) before local today
+  to `weeksAhead` (12) after. "Today" uses the browser's IANA time zone (`zoneinfo`) or, without tzdata in the image,
+  the saved UTC offset — same reason as `macrosfirst_local_today`.
+- **Google**: OAuth via `/gcal/login` → `/gcal/callback`, localhost-only like Strava (Google allows plain-http redirect
+  URIs only on localhost). Scope `calendar`. Tokens in `secrets/google_tokens.json`. By default a dedicated calendar
+  "Training (Energy Balance)" is created on first export; any writable calendar can be picked instead. **Export =
+  replace within the window**: events tagged with private extended property `ebApp=energy-balance` are listed and
+  diffed by `ebKey` (`<entry id>@<date>`) / `ebHash` → insert / update in place / delete; untagged events are never
+  touched, and tagged ones outside the window are left alone (history). Optional auto-sync (`autoSync`): debounced
+  20 s after any `training-schedule` write or plan import, plus daily at 04:30. Store keys: `calendar-export`
+  (settings), `calendar-export-last` (outcome shown in the card).
+- **Other apps**: `GET /api/calendar/export.ics` (download; UIDs = `ebKey`, so re-importing updates in Apple Calendar /
+  Outlook) and a subscription feed `GET /calendar/feed/<token>.ics` — the only route that skips Basic Auth (calendar
+  apps can't log in); token in store key `calendar-feed`, rotatable / disable-able from the card. Google Calendar's
+  "From URL" can't reach a LAN server, hence the API path.
+- UI: `CalendarExportCard` (self-contained), in Setup → Calendar export and the Schedule tab's "Export to calendar" pop-up.
 
 ## UI layout (Setup / Log)
 
@@ -446,6 +482,7 @@ looking for the longest valid-JSON prefix) — keep it around.
 | `macrosfirst_api_token` | — | MacrosFirst personal access token |
 | `macrosfirst_sync_time` | `"04:00"` | Daily auto-sync time (24h, local time) |
 | `macrosfirst_push_targets` | `false` | Push the app's daily targets into MacrosFirst's Nutritional Plan on Sync (toggle in Setup) |
+| `google_client_id` / `google_client_secret` | — | Google OAuth client ("Web application") for calendar export |
 
 ## Known limitations / deliberately not built
 

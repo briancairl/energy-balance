@@ -494,6 +494,8 @@
       if (o.entry.sourceActivity) e.sourceActivity = o.entry.sourceActivity;
       if (o.entry.fuel) e.fuel = o.entry.fuel;
       if (o.entry.key === true) e.key = true;
+      e.linkId = sessionLinkId(o.entry);
+      if (o.entry.followsId) e.followsId = o.entry.followsId;
     }
     return e;
   }
@@ -587,6 +589,7 @@
         notes: entry.notes || ""
       };
       if (entry.startTime) e.startTime = entry.startTime;
+      if (entry.followsId) e.followsId = entry.followsId;
       if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
       out.push(e);
     }
@@ -3271,6 +3274,8 @@
       date: toLocalISODate(/* @__PURE__ */ new Date()),
       startTime: "",
       // "" = not specified
+      followsId: "",
+      // "" = own start time; else the link id of the session this one starts right after
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
       taperEnabled: true,
       taperDays: String(DEFAULT_TAPER_DAYS),
@@ -3302,8 +3307,9 @@
       durationMin: parseInt(form.durationMin) || 0,
       notes: form.notes,
       sourceActivity: form.sourceActivity,
-      startTime: normalizeStartTime(form.startTime)
+      startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime)
     };
+    if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
     if (form.kind === "race") {
       return {
         kind: "race",
@@ -3332,7 +3338,8 @@
       durationMin: String(s.durationMin),
       notes: s.notes || "",
       sourceActivity: s.sourceActivity || null,
-      startTime: normalizeStartTime(s.startTime) || ""
+      startTime: normalizeStartTime(s.startTime) || "",
+      followsId: s.kind !== "race" && s.followsId ? s.followsId : ""
     };
     if (s.kind === "race") {
       return {
@@ -3375,6 +3382,75 @@
     if (!a.startTime || !b.startTime) return a.startTime ? -1 : b.startTime ? 1 : 0;
     return a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0;
   }
+  function sessionLinkId(s) {
+    return s && (s.linkId || s.id) || null;
+  }
+  function addMinutesToTime(t, min) {
+    const [h, m] = t.split(":").map(Number);
+    const total = h * 60 + m + Math.round(min || 0);
+    if (total >= 24 * 60) return null;
+    return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+  }
+  function orderDaySessions(sessions) {
+    const byLink = /* @__PURE__ */ new Map();
+    for (const x of sessions) if (!byLink.has(sessionLinkId(x))) byLink.set(sessionLinkId(x), x);
+    const prevOf = (x) => {
+      const p = x.followsId ? byLink.get(x.followsId) : null;
+      return p && p !== x ? p : null;
+    };
+    const memo = /* @__PURE__ */ new Map();
+    function start(x, seen = /* @__PURE__ */ new Set()) {
+      if (memo.has(x)) return memo.get(x);
+      const p = prevOf(x);
+      let t = x.startTime || null;
+      if (p && !seen.has(x)) {
+        seen.add(x);
+        const ps = start(p, seen);
+        t = ps ? addMinutesToTime(ps, p.durationMin) : null;
+      }
+      memo.set(x, t);
+      return t;
+    }
+    const out = [];
+    const placed = /* @__PURE__ */ new Set();
+    function place(x) {
+      if (placed.has(x)) return;
+      placed.add(x);
+      out.push({ ...x, startTime: start(x), after: prevOf(x) });
+      sessions.filter((y) => prevOf(y) === x).forEach(place);
+    }
+    const roots = sessions.filter((x) => !prevOf(x) || placed.has(prevOf(x))).map((x) => ({ ...x, startTime: start(x), _x: x })).sort(byStartTime).map((r) => r._x);
+    roots.forEach(place);
+    sessions.forEach(place);
+    return out;
+  }
+  function shortSessionLabel(s) {
+    return `${s.activityType} Z${s.zone} \xB7 ${s.durationMin}m${s.notes ? ` \xB7 ${s.notes}` : ""}`;
+  }
+  function brickCandidates(schedule, form, selfId) {
+    const selfLink = selfId ? sessionLinkId(schedule.find((x) => x.id === selfId)) : null;
+    const leadsToSelf = (x) => {
+      const seen = /* @__PURE__ */ new Set();
+      let cur = x;
+      while (cur && cur.followsId && !seen.has(cur)) {
+        if (selfLink && cur.followsId === selfLink) return true;
+        seen.add(cur);
+        cur = schedule.find((y) => sessionLinkId(y) === cur.followsId && y.kind !== "race");
+      }
+      return false;
+    };
+    const days = form.kind === "single" ? [weekdayOfKey(form.date)] : form.daysOfWeek;
+    const out = [];
+    const seenLinks = /* @__PURE__ */ new Set();
+    for (const x of schedule) {
+      if (x.kind === "race" || x.id === selfId || selfLink && sessionLinkId(x) === selfLink) continue;
+      const ok = form.kind === "single" ? x.kind === "single" ? x.date === form.date : getScheduledSessionsForDate([x], form.date).length > 0 : x.kind !== "single" && (x.daysOfWeek || []).some((d) => days.includes(d));
+      if (!ok || leadsToSelf(x) || seenLinks.has(sessionLinkId(x))) continue;
+      seenLinks.add(sessionLinkId(x));
+      out.push(x);
+    }
+    return out;
+  }
   function ScheduleEntryEditor({
     initialForm,
     isEdit,
@@ -3385,7 +3461,9 @@
     allowedKinds = ["single", "race"],
     requireEndDate = false,
     saveLabel = null,
-    weekStart = 0
+    weekStart = 0,
+    schedule = [],
+    editingId = null
   }) {
     var _a;
     const [form, setForm] = useState(initialForm);
@@ -3510,7 +3588,43 @@
         onChange: (e) => setForm((f) => ({ ...f, endDate: e.target.value })),
         style: { opacity: form.ongoing && !requireEndDate ? 0.5 : 1 }
       }
-    ))), !requireEndDate && /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Start time" }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
+    ))), !requireEndDate && /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginBottom: 10, cursor: "pointer", whiteSpace: "nowrap" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: form.ongoing, onChange: (e) => setForm((f) => ({ ...f, ongoing: e.target.checked })) }), "Ongoing"))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Start time" }, form.kind !== "race" && (() => {
+      const cands = brickCandidates(schedule, form, editingId);
+      const current = form.followsId ? schedule.find((x) => sessionLinkId(x) === form.followsId) : null;
+      const list = current && !cands.includes(current) ? [current, ...cands] : cands;
+      if (!list.length && !form.followsId) return null;
+      return /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 4, marginBottom: 8, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => setForm((f) => ({ ...f, followsId: "" })),
+          className: `subtab ${!form.followsId ? "active" : ""}`,
+          style: { padding: "6px 11px", fontSize: 12 }
+        },
+        "At a set time"
+      ), /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => setForm((f) => ({ ...f, followsId: f.followsId || sessionLinkId(list[0]) || "" })),
+          disabled: !list.length,
+          className: `subtab ${form.followsId ? "active" : ""}`,
+          style: { padding: "6px 11px", fontSize: 12 }
+        },
+        "Right after another session (brick)"
+      ), form.followsId && /* @__PURE__ */ React.createElement(
+        "select",
+        {
+          className: "inp",
+          value: form.followsId,
+          "aria-label": "Starts right after",
+          onChange: (e) => setForm((f) => ({ ...f, followsId: e.target.value })),
+          style: { marginTop: 6 }
+        },
+        !current && /* @__PURE__ */ React.createElement("option", { value: form.followsId }, "(that session is no longer on the schedule)"),
+        list.map((x) => /* @__PURE__ */ React.createElement("option", { key: x.id, value: sessionLinkId(x) }, x.startTime ? `${fmtStartTime(x.startTime)} \xB7 ` : "", shortSessionLabel(x), x.kind === "single" ? "" : ` \xB7 ${(x.daysOfWeek || []).map((n) => WEEKDAY_LABELS[n]).join("/")}`))
+      ));
+    })(), form.kind !== "race" && form.followsId ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, lineHeight: 1.5 } }, "Starts as soon as that session ends, on ", form.kind === "single" ? "this date" : "each day both happen", ". Its time follows along if that session moves or changes length; if it's untimed, this one is too.") : /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(
       "input",
       {
         className: "inp",
@@ -3626,8 +3740,8 @@
       const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
       const raceToday = races.find((r) => r.raceDate === key);
       const carbLoad = getCarbLoadState(schedule, key);
-      sessions.sort(byStartTime);
-      const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
+      const ordered = orderDaySessions(sessions);
+      const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...ordered] : ordered;
       const dayActuals = actualsByDate[key] || [];
       const { pairs, extras } = matchDayActivities(plannedItems, dayActuals, matchOverrides[key]);
       const weightForDay = (_a = weightLog[key]) != null ? _a : parseFloat(profile.weightKg) || null;
@@ -3805,7 +3919,7 @@
             "div",
             {
               onClick,
-              title: `${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${day.taper ? " \xB7 tapered" : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
+              title: `${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} \xB7 ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} \xB7 ` : ""}${planned.activityType} \xB7 ${ZONES[planned.zone - 1].label.split(" \xB7 ")[1]} \xB7 ${planned.durationMin}min${planned.notes ? ` \xB7 ${planned.notes}` : ""}${day.taper ? " \xB7 tapered" : ""}${isGroup ? " \xB7 matched to multiple activities" : ""} \u2014 click to edit`,
               style: {
                 cursor: "pointer",
                 background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -3822,7 +3936,7 @@
                 overflow: "hidden"
               }
             },
-            /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
+            /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.after && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, "\u21B3 "), planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[planned.activityType] || "\u{1F3AF}"),
             isPreloadWorthy(planned) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
             isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink })
@@ -4026,6 +4140,7 @@
       /* @__PURE__ */ React.createElement(
         ScheduleEntryList,
         {
+          allEntries: schedule,
           entries: listView === "races" ? races : listView === "single" ? singles : recurring,
           empty: listView === "races" ? "No races scheduled." : listView === "single" ? "No single sessions scheduled." : "No recurring sessions.",
           onEdit: (s) => openEdit(s.id),
@@ -4047,6 +4162,8 @@
           isEdit: !!editor.id,
           activityLibrary,
           weekStart: ws,
+          schedule,
+          editingId: editor.id,
           onSave: saveEditor,
           onCancel: () => setEditor(null),
           onDelete: editor.id ? () => {
@@ -4078,10 +4195,13 @@
       ), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: close }, "Cancel")));
     })());
   }
-  function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
+  function ScheduleEntryList({ entries, empty, onEdit, onDelete, allEntries = null }) {
     if (!entries.length) return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, empty);
     const iconBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim };
-    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.startTime && /* @__PURE__ */ React.createElement(React.Fragment, null, fmtStartTime(s.startTime), " \xB7 "), s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
+    return /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8 } }, entries.map((s) => /* @__PURE__ */ React.createElement("div", { key: s.id, style: scheduleRowStyle(false) }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1, minWidth: 0 } }, s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.notes || s.activityType), " \xB7 ", s.activityType, " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, s.activityType), " \xB7 ", ZONES[s.zone - 1].label.split(" \xB7 ")[1], " \xB7 ", s.durationMin, "min"), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 11, marginTop: 2 } }, s.followsId && /* @__PURE__ */ React.createElement(React.Fragment, null, "right after ", (() => {
+      const p = s.kind !== "race" && entries.concat(allEntries || []).find((x) => sessionLinkId(x) === s.followsId);
+      return p ? shortSessionLabel(p) : "a session no longer scheduled";
+    })(), " \xB7 "), !s.followsId && s.startTime && /* @__PURE__ */ React.createElement(React.Fragment, null, fmtStartTime(s.startTime), " \xB7 "), s.kind === "race" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.raceDate, " \xB7 ", s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper", " \xB7 ", raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load") : s.kind === "single" ? /* @__PURE__ */ React.createElement(React.Fragment, null, s.date, s.notes ? ` \xB7 ${s.notes}` : "") : /* @__PURE__ */ React.createElement(React.Fragment, null, s.daysOfWeek.map((n) => WEEKDAY_LABELS[n]).join(", "), " \xB7 from ", s.startDate, s.endDate ? ` to ${s.endDate}` : " (ongoing)", s.notes ? ` \xB7 ${s.notes}` : "", s.skipDates && s.skipDates.length ? ` \xB7 ${s.skipDates.length} day${s.skipDates.length === 1 ? "" : "s"} skipped` : ""), s.sourceActivity && ` \xB7 modeled on ${s.sourceActivity.date} (${s.sourceActivity.name})`, s.source && ` \xB7 from ${s.source}`)), /* @__PURE__ */ React.createElement("button", { title: "Edit", onClick: () => onEdit(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 13, color: dim })), /* @__PURE__ */ React.createElement("button", { title: "Delete", onClick: () => onDelete(s), style: iconBtn }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 13, color: coral })))));
   }
   const DESIGNER_QUANT_STEPS = [0, 5, 10, 15, 30];
   const DESIGNER_WEEK_COUNTS = [8, 12, 16, 26, 52];
@@ -4597,6 +4717,7 @@
         initialForm: repeatForm,
         isEdit: false,
         activityLibrary,
+        schedule,
         allowedKinds: ["recurring"],
         requireEndDate: true,
         saveLabel: "Add sessions",

@@ -48,6 +48,44 @@ class ExpandTest(unittest.TestCase):
         self.assertEqual([o["entryId"] for o in ce.expand_schedule(sched, "2026-12-08", "2026-12-08")], ["a", "b"])
 
 
+class BrickTest(unittest.TestCase):
+    def test_follow_chain(self):
+        sched = [
+            {"id": "bike", "kind": "single", "activityType": "Ride", "zone": 2, "durationMin": 120, "date": "2026-12-12", "startTime": "07:00"},
+            {"id": "run", "kind": "single", "activityType": "Run", "zone": 3, "durationMin": 30, "date": "2026-12-12", "followsId": "bike"},
+            {"id": "jog", "kind": "single", "activityType": "Run", "zone": 1, "durationMin": 10, "date": "2026-12-12", "followsId": "run"},
+            # weekly Saturday swim, followed by a weekly bike linked to it
+            {"id": "swim", "kind": "recurring", "activityType": "Swim", "zone": 2, "durationMin": 45, "daysOfWeek": [6],
+             "startDate": "2026-12-01", "endDate": None, "startTime": "06:00", "skipDates": ["2026-12-19"]},
+            {"id": "b2", "kind": "recurring", "activityType": "Ride", "zone": 2, "durationMin": 60, "daysOfWeek": [6],
+             "startDate": "2026-12-01", "endDate": None, "followsId": "swim"},
+            # designer copy of the swim on another date answers to the same link id
+            {"id": "copy", "kind": "single", "activityType": "Swim", "zone": 2, "durationMin": 30, "date": "2026-12-19",
+             "startTime": "08:00", "linkId": "swim"},
+        ]
+        occ = {o["key"]: o for o in ce.expand_schedule(sched, "2026-12-12", "2026-12-19")}
+        self.assertEqual(occ["run@2026-12-12"]["startTime"], "09:00")
+        self.assertEqual(occ["jog@2026-12-12"]["startTime"], "09:30")
+        self.assertEqual(occ["b2@2026-12-12"]["startTime"], "06:45")
+        self.assertEqual(occ["b2@2026-12-19"]["startTime"], "08:30")  # follows the copy
+        ev = {e["key"]: e for e in ce.build_events(sched, "2026-12-12", "2026-12-12")}
+        self.assertIn("Brick: starts right after Ride Z2 · 2h", ev["run@2026-12-12"]["description"])
+        self.assertFalse(ev["run@2026-12-12"]["allDay"])
+
+    def test_missing_or_untimed_predecessor(self):
+        sched = [
+            {"id": "a", "kind": "single", "activityType": "Ride", "zone": 2, "durationMin": 60, "date": "2026-12-12"},
+            {"id": "b", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 20, "date": "2026-12-12", "followsId": "a"},
+            {"id": "c", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 20, "date": "2026-12-12", "followsId": "gone"},
+            {"id": "x", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 20, "date": "2026-12-12", "followsId": "y", "startTime": "10:00"},
+            {"id": "y", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 20, "date": "2026-12-12", "followsId": "x"},
+        ]
+        occ = {o["entryId"]: o for o in ce.expand_schedule(sched, "2026-12-12", "2026-12-12")}
+        self.assertIsNone(occ["b"]["startTime"])  # predecessor untimed -> untimed
+        self.assertIsNone(occ["c"]["startTime"])  # predecessor gone -> own time (none)
+        self.assertEqual(len(occ), 5)             # a cycle doesn't hang or drop anything
+
+
 class EventTest(unittest.TestCase):
     def test_timed_and_all_day(self):
         evs = {e["key"]: e for e in ce.build_events(SCHEDULE, "2026-12-07", "2026-12-13")}

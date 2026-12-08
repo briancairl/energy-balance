@@ -169,6 +169,15 @@ src/js/app.js` confirms the compiled output is valid JS.
   (`singleFromOccurrence`; copying *Actual* weeks takes the synced activity's start time) and plan imports
   (`startTime` / `time` on a plan session, `schedule_sync.py`). Calendar chips show it and sort timed sessions first,
   by time. The model ignores it.
+- **Brick sessions**: a non-race entry may carry `followsId` instead of a start time: it starts the moment that
+  session ends, on the same date (chained, e.g. swim → bike → run). `followsId` is the predecessor's *link id*
+  (`linkId || id`); designer splits/copies set `linkId` to the original entry's link id and keep `followsId`, so a
+  copied brick week stays linked on its new dates and a recurring follower still finds a split-out occurrence.
+  Resolved per date by `orderDaySessions` (JS) / `resolve_bricks` (Python): predecessor start + duration; untimed
+  predecessor → untimed; predecessor not on that date → the entry's own `startTime` (normally none); past midnight →
+  untimed; cycles don't hang. The editor's "Right after another session (brick)" lists sessions on that date
+  (single) or sharing a weekday (recurring), minus anything that already follows this one. Chips show `↳`; the
+  calendar export gets the resolved time and a "Brick: starts right after …" line.
 - **Events** (`calendar_export.py`): timed event of `durationMin` if a start time is set, otherwise an all-day event
   marked free. Summary like `Run Z2 · 45 min · notes`; races `🏆 <name>`. Window: `pastDays` (7) before local today
   to `weeksAhead` (12) after. "Today" uses the browser's IANA time zone (`zoneinfo`) or, without tzdata in the image,

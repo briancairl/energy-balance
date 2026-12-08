@@ -103,7 +103,9 @@ export, or Schedule → Export to calendar). Each export replaces the app's own
 events in the window (a week back to N weeks ahead) with the current
 schedule, and can keep running automatically after every schedule change.
 Sessions with a start time become timed events; ones without (start time
-"not specified", the default) become all-day events.
+"not specified", the default) become all-day events. A session can also be
+set to start right after another one (a brick); its time follows along when
+the first session moves or changes length.
 
 One-time Google setup: in the Google Cloud console create a project, enable
 the Google Calendar API, set up the OAuth consent screen (External, add

@@ -559,6 +559,10 @@ function singleFromOccurrence(o, date, durationMin) {
     if (o.entry.sourceActivity) e.sourceActivity = o.entry.sourceActivity;
     if (o.entry.fuel) e.fuel = o.entry.fuel;
     if (o.entry.key === true) e.key = true;
+    // Brick links survive splits and copies: the copy answers to the same
+    // link id as its original, and keeps following what the original followed.
+    e.linkId = sessionLinkId(o.entry);
+    if (o.entry.followsId) e.followsId = o.entry.followsId;
   }
   return e;
 }
@@ -654,6 +658,7 @@ function expandRepeatingToSingles(entry) {
     const e = { id: newScheduleId(), kind: "single", activityType: entry.activityType, zone: entry.zone,
       durationMin: entry.durationMin, date: k, notes: entry.notes || "" };
     if (entry.startTime) e.startTime = entry.startTime;
+    if (entry.followsId) e.followsId = entry.followsId;
     if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
     out.push(e);
   }
@@ -4428,6 +4433,7 @@ function emptyScheduleForm() {
     notes: "",
     date: toLocalISODate(new Date()),
     startTime: "", // "" = not specified
+    followsId: "", // "" = own start time; else the link id of the session this one starts right after
     raceDate: toLocalISODate(new Date()),
     taperEnabled: true,
     taperDays: String(DEFAULT_TAPER_DAYS),
@@ -4459,8 +4465,9 @@ function scheduleEntryFromForm(form) {
     durationMin: parseInt(form.durationMin) || 0,
     notes: form.notes,
     sourceActivity: form.sourceActivity,
-    startTime: normalizeStartTime(form.startTime),
+    startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime),
   };
+  if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
   if (form.kind === "race") {
     return { kind: "race", ...base, raceDate: form.raceDate,
       taperDays: form.taperEnabled ? Math.max(1, parseInt(form.taperDays) || DEFAULT_TAPER_DAYS) : 0,
@@ -4473,7 +4480,8 @@ function scheduleEntryFromForm(form) {
 }
 function scheduleFormFromEntry(s) {
   const common = { ...emptyScheduleForm(), activityType: normalizeActivityType(s.activityType), zone: s.zone, durationMin: String(s.durationMin),
-    notes: s.notes || "", sourceActivity: s.sourceActivity || null, startTime: normalizeStartTime(s.startTime) || "" };
+    notes: s.notes || "", sourceActivity: s.sourceActivity || null, startTime: normalizeStartTime(s.startTime) || "",
+    followsId: s.kind !== "race" && s.followsId ? s.followsId : "" };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
       taperEnabled: (s.taperDays ?? DEFAULT_TAPER_DAYS) > 0, taperDays: String(s.taperDays || DEFAULT_TAPER_DAYS),
@@ -4505,6 +4513,91 @@ function byStartTime(a, b) {
   if (!a.startTime || !b.startTime) return a.startTime ? -1 : b.startTime ? 1 : 0;
   return a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0;
 }
+// ---------- brick sessions ----------
+// A session with `followsId` starts right when another session on the same
+// date ends (bike → run brick, swim → bike, …). followsId holds that
+// session's *link id*: its own id, or for a designer copy/split the id of the
+// entry it was copied from (`linkId`), so a copied brick block stays linked
+// on its new dates. The start is resolved per date: the predecessor's start
+// + duration, chained. If the predecessor isn't on that date (deleted,
+// skipped), the session falls back to its own start time (normally none).
+function sessionLinkId(s) { return (s && (s.linkId || s.id)) || null; }
+function addMinutesToTime(t, min) {
+  const [h, m] = t.split(":").map(Number);
+  const total = h * 60 + m + Math.round(min || 0);
+  if (total >= 24 * 60) return null; // past midnight: no sensible same-day time
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+// One date's sessions in display order (timed by start, untimed after, each
+// brick follower right after the session it follows), as copies with
+// startTime set to the resolved start and `after` set to the session they
+// follow (null if none / not on this date).
+function orderDaySessions(sessions) {
+  const byLink = new Map();
+  for (const x of sessions) if (!byLink.has(sessionLinkId(x))) byLink.set(sessionLinkId(x), x);
+  const prevOf = (x) => {
+    const p = x.followsId ? byLink.get(x.followsId) : null;
+    return p && p !== x ? p : null;
+  };
+  const memo = new Map();
+  function start(x, seen = new Set()) {
+    if (memo.has(x)) return memo.get(x);
+    const p = prevOf(x);
+    let t = x.startTime || null;
+    if (p && !seen.has(x)) {
+      seen.add(x);
+      const ps = start(p, seen);
+      t = ps ? addMinutesToTime(ps, p.durationMin) : null;
+    }
+    memo.set(x, t);
+    return t;
+  }
+  const out = [];
+  const placed = new Set();
+  function place(x) {
+    if (placed.has(x)) return;
+    placed.add(x);
+    out.push({ ...x, startTime: start(x), after: prevOf(x) });
+    sessions.filter((y) => prevOf(y) === x).forEach(place);
+  }
+  const roots = sessions.filter((x) => !prevOf(x) || placed.has(prevOf(x)))
+    .map((x) => ({ ...x, startTime: start(x), _x: x })).sort(byStartTime).map((r) => r._x);
+  roots.forEach(place);
+  sessions.forEach(place); // anything left (a follow cycle) still shows
+  return out;
+}
+function shortSessionLabel(s) {
+  return `${s.activityType} Z${s.zone} · ${s.durationMin}m${s.notes ? ` · ${s.notes}` : ""}`;
+}
+// Candidates for "starts right after" in the editor: other non-race sessions
+// on the form's date (single) or sharing a weekday with it (recurring),
+// excluding anything that already follows this entry (no cycles).
+function brickCandidates(schedule, form, selfId) {
+  const selfLink = selfId ? sessionLinkId(schedule.find((x) => x.id === selfId)) : null;
+  const leadsToSelf = (x) => {
+    const seen = new Set();
+    let cur = x;
+    while (cur && cur.followsId && !seen.has(cur)) {
+      if (selfLink && cur.followsId === selfLink) return true;
+      seen.add(cur);
+      cur = schedule.find((y) => sessionLinkId(y) === cur.followsId && y.kind !== "race");
+    }
+    return false;
+  };
+  const days = form.kind === "single" ? [weekdayOfKey(form.date)] : form.daysOfWeek;
+  const out = [];
+  const seenLinks = new Set();
+  for (const x of schedule) {
+    if (x.kind === "race" || x.id === selfId || (selfLink && sessionLinkId(x) === selfLink)) continue;
+    const ok = form.kind === "single"
+      ? (x.kind === "single" ? x.date === form.date : getScheduledSessionsForDate([x], form.date).length > 0)
+      : x.kind !== "single" && (x.daysOfWeek || []).some((d) => days.includes(d));
+    if (!ok || leadsToSelf(x) || seenLinks.has(sessionLinkId(x))) continue;
+    seenLinks.add(sessionLinkId(x));
+    out.push(x);
+  }
+  return out;
+}
 
 // Add/edit form for one schedule entry (recurring session, single session or
 // race), shown in a pop-up. Owns its own draft so cancelling discards it.
@@ -4513,7 +4606,8 @@ function byStartTime(a, b) {
 // allowedKinds={["recurring"]} and requireEndDate (a bounded range, expanded
 // into single sessions). Editing an existing recurring entry still works here.
 function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onCancel, onDelete,
-  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0 }) {
+  allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0,
+  schedule = [], editingId = null }) {
   const [form, setForm] = useState(initialForm);
   const [error, setError] = useState(null);
   function applySourceActivity(key) {
@@ -4699,7 +4793,39 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
 
         <div style={{ marginTop: 14 }}>
           <Field label="Start time">
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            {form.kind !== "race" && (() => {
+              const cands = brickCandidates(schedule, form, editingId);
+              const current = form.followsId ? schedule.find((x) => sessionLinkId(x) === form.followsId) : null;
+              const list = current && !cands.includes(current) ? [current, ...cands] : cands;
+              if (!list.length && !form.followsId) return null;
+              return (
+                <div style={{ display: "flex", gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
+                  <button type="button" onClick={() => setForm((f) => ({ ...f, followsId: "" }))}
+                    className={`subtab ${!form.followsId ? "active" : ""}`} style={{ padding: "6px 11px", fontSize: 12 }}>At a set time</button>
+                  <button type="button" onClick={() => setForm((f) => ({ ...f, followsId: f.followsId || sessionLinkId(list[0]) || "" }))}
+                    disabled={!list.length}
+                    className={`subtab ${form.followsId ? "active" : ""}`} style={{ padding: "6px 11px", fontSize: 12 }}>Right after another session (brick)</button>
+                  {form.followsId && (
+                    <select className="inp" value={form.followsId} aria-label="Starts right after"
+                      onChange={(e) => setForm((f) => ({ ...f, followsId: e.target.value }))} style={{ marginTop: 6 }}>
+                      {!current && <option value={form.followsId}>(that session is no longer on the schedule)</option>}
+                      {list.map((x) => (
+                        <option key={x.id} value={sessionLinkId(x)}>
+                          {x.startTime ? `${fmtStartTime(x.startTime)} · ` : ""}{shortSessionLabel(x)}
+                          {x.kind === "single" ? "" : ` · ${(x.daysOfWeek || []).map((n) => WEEKDAY_LABELS[n]).join("/")}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              );
+            })()}
+            {form.kind !== "race" && form.followsId ? (
+              <div style={{ fontSize: 11.5, color: dim, lineHeight: 1.5 }}>
+                Starts as soon as that session ends, on {form.kind === "single" ? "this date" : "each day both happen"}. Its time
+                follows along if that session moves or changes length; if it's untimed, this one is too.
+              </div>
+            ) : <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <input className="inp" type="time" value={form.startTime || ""} aria-label="Start time"
                 onChange={(e) => setForm((f) => ({ ...f, startTime: e.target.value }))} style={{ width: 150 }} />
               {form.startTime ? (
@@ -4708,7 +4834,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
               ) : (
                 <span style={{ fontSize: 11.5, color: dim }}>Not specified — exported to calendars as an all-day event</span>
               )}
-            </div>
+            </div>}
           </Field>
         </div>
 
@@ -4828,8 +4954,8 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const { sessions, taper } = getEffectiveSessionsForDate(schedule, key);
     const raceToday = races.find((r) => r.raceDate === key);
     const carbLoad = getCarbLoadState(schedule, key);
-    sessions.sort(byStartTime);
-    const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...sessions] : sessions;
+    const ordered = orderDaySessions(sessions);
+    const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...ordered] : ordered;
     const dayActuals = actualsByDate[key] || [];
     const { pairs, extras } = matchDayActivities(plannedItems, dayActuals, matchOverrides[key]);
 
@@ -4979,7 +5105,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                 );
               }
               return (
-                <div onClick={onClick} title={`${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${day.taper ? " · tapered" : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
+                <div onClick={onClick} title={`${planned.after ? `Brick: right after ${shortSessionLabel(planned.after)} · ` : ""}${planned.startTime ? `${fmtStartTime(planned.startTime)} · ` : ""}${planned.activityType} · ${ZONES[planned.zone - 1].label.split(" · ")[1]} · ${planned.durationMin}min${planned.notes ? ` · ${planned.notes}` : ""}${day.taper ? " · tapered" : ""}${isGroup ? " · matched to multiple activities" : ""} — click to edit`}
                   style={{
                     cursor: "pointer",
                     background: ACTIVITY_COLORS[planned.activityType] || dim,
@@ -4995,7 +5121,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     opacity: day.taper ? 0.65 : 1,
                     overflow: "hidden",
                   }}>
-                  <span className="cal-chip-text">{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
+                  <span className="cal-chip-text">{planned.after && <span className="cal-chip-time">↳ </span>}{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[planned.activityType] || "🎯"}</span>
                   {isPreloadWorthy(planned) && <Icon path={ICONS.flame} size={9} color={ink} />}
                   {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
@@ -5249,7 +5375,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
               </button>
             </div>
           )}>
-          <ScheduleEntryList
+          <ScheduleEntryList allEntries={schedule}
             entries={listView === "races" ? races : listView === "single" ? singles : recurring}
             empty={listView === "races" ? "No races scheduled." : listView === "single" ? "No single sessions scheduled." : "No recurring sessions."}
             onEdit={(s) => openEdit(s.id)}
@@ -5261,6 +5387,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         <Modal title={editor.id ? "Edit schedule entry" : "Add to schedule"} onClose={() => setEditor(null)}
           icon={editor.form.kind === "race" ? ICONS.trophy : ICONS.calendar} maxWidth={720}>
           <ScheduleEntryEditor initialForm={editor.form} isEdit={!!editor.id} activityLibrary={activityLibrary} weekStart={ws}
+            schedule={schedule} editingId={editor.id}
             onSave={saveEditor} onCancel={() => setEditor(null)}
             onDelete={editor.id ? () => { setConfirmDelete({ planned: { id: editor.id }, dateKey: editor.dateKey }); setEditor(null); } : null} />
         </Modal>
@@ -5306,7 +5433,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   );
 }
 
-function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
+function ScheduleEntryList({ entries, empty, onEdit, onDelete, allEntries = null }) {
   if (!entries.length) return <div style={{ fontSize: 12.5, color: dim }}>{empty}</div>;
   const iconBtn = { background: "none", border: "none", cursor: "pointer", padding: 4, color: dim };
   return (
@@ -5318,7 +5445,8 @@ function ScheduleEntryList({ entries, empty, onEdit, onDelete }) {
               ? <><b>{s.notes || s.activityType}</b> · {s.activityType} · {ZONES[s.zone - 1].label.split(" · ")[1]} · {s.durationMin}min</>
               : <><b>{s.activityType}</b> · {ZONES[s.zone - 1].label.split(" · ")[1]} · {s.durationMin}min</>}
             <div style={{ color: dim, fontSize: 11, marginTop: 2 }}>
-              {s.startTime && <>{fmtStartTime(s.startTime)} · </>}
+              {s.followsId && <>right after {(() => { const p = s.kind !== "race" && entries.concat(allEntries || []).find((x) => sessionLinkId(x) === s.followsId); return p ? shortSessionLabel(p) : "a session no longer scheduled"; })()} · </>}
+              {!s.followsId && s.startTime && <>{fmtStartTime(s.startTime)} · </>}
               {s.kind === "race"
                 ? <>{s.raceDate} · {s.taperDays > 0 ? `taper starts ${s.taperDays}d out` : "no taper"} · {raceCarbLoadDays(s) > 0 ? `carb-load ${raceCarbLoadDays(s)}d` : "no carb-load"}</>
                 : s.kind === "single"
@@ -5976,7 +6104,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
 
       {repeatForm && (
         <Modal title="Add repeating sessions" onClose={() => setRepeatForm(null)} icon={ICONS.calendar} maxWidth={720}>
-          <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary}
+          <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary} schedule={schedule}
             allowedKinds={["recurring"]} requireEndDate saveLabel="Add sessions" weekStart={ws}
             onSave={saveRepeat} onCancel={() => setRepeatForm(null)} onDelete={null} />
         </Modal>

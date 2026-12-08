@@ -88,6 +88,9 @@ def expand_schedule(schedule, from_date, to_date):
             "notes": (s.get("notes") or "").strip(),
             "fuel": s.get("fuel") if isinstance(s.get("fuel"), dict) else None,
             "keySession": s.get("key") is True,
+            "linkId": s.get("linkId") or s.get("id"),
+            "followsId": (s.get("followsId") or None) if not is_race else None,
+            "after": None,
         }
 
     for s in schedule or []:
@@ -118,8 +121,52 @@ def expand_schedule(schedule, from_date, to_date):
                     d += dt.timedelta(days=1)
         except (KeyError, ValueError, TypeError):
             continue  # a malformed entry shouldn't sink the whole export
-    out.sort(key=lambda o: (o["date"], o["startTime"] or "", not o["isRace"]))
+    by_date = {}
+    for o in out:
+        by_date.setdefault(o["date"], []).append(o)
+    for day in by_date.values():
+        resolve_bricks(day)
+    # untimed: original order; brick followers right after their predecessor
+    out.sort(key=lambda o: (o["date"], o["startTime"] or "~", not o["isRace"]))
     return out
+
+
+def add_minutes(t, minutes):
+    h, m = map(int, t.split(":"))
+    total = h * 60 + m + int(minutes or 0)
+    if total >= 24 * 60:
+        return None
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def resolve_bricks(day):
+    """Brick sessions (mirrors orderDaySessions in the frontend): a session
+    with followsId starts when the session on the same date whose link id
+    (linkId, else id) matches ends, chained. If that session isn't on the
+    date, the follower keeps its own startTime. Sets startTime and `after`
+    (the predecessor occurrence) in place."""
+    by_link = {}
+    for o in day:
+        if not o["isRace"]:
+            by_link.setdefault(o["linkId"], o)
+    memo = {}
+
+    def start(o, seen):
+        if id(o) in memo:
+            return memo[id(o)]
+        p = by_link.get(o["followsId"]) if o["followsId"] else None
+        t = o["startTime"]
+        if p is not None and p is not o and id(o) not in seen:
+            seen.add(id(o))
+            ps = start(p, seen)
+            t = add_minutes(ps, p["durationMin"]) if ps else None
+            o["after"] = p
+        memo[id(o)] = t
+        return t
+
+    resolved = [(o, start(o, set())) for o in day]
+    for o, t in resolved:
+        o["startTime"] = t
 
 
 def fmt_duration(minutes):
@@ -163,7 +210,11 @@ def event_from_occurrence(o):
             bits.append(f"{fuel['sodiumMgPerH']} mg sodium/h")
         if bits:
             lines.append("Fueling: " + ", ".join(bits))
-    if not o["startTime"]:
+    if o.get("after"):
+        a = o["after"]
+        lines.insert(0, f"Brick: starts right after {a['activityType']}"
+                        + (f" Z{a['zone']}" if a["zone"] else "") + (f" · {fmt_duration(a['durationMin'])}" if a["durationMin"] else ""))
+    elif not o["startTime"]:
         lines.append("Start time not specified.")
     lines.append("")
     lines.append("From Energy Balance. Changes made here are overwritten on the next export; edit the schedule in the app instead.")

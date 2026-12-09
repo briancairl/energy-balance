@@ -173,5 +173,80 @@ class Projection(unittest.TestCase):
         self.assertEqual(ic.carb_g_per_kg_for_load(9999), 12.0)
 
 
+class LiveScheduleProjection(unittest.TestCase):
+    COSTS = {d: {"kcalPerHourByZone": {z: 600 + 100 * z for z in range(1, 6)}} for d in ic.DISCIPLINES}
+    CAL = {"sessionCost": COSTS, "energyBalance": {"neat": 1.3, "activityScale": 1.0}}
+    ATH = {"weightKg": 75.0, "sex": "male", "heightCm": 188.0, "age": 34, "goal": "maintain",
+           "buildRatePct": 0.2, "loseRatePct": 0.5, "proteinGPerKg": 2.0, "targetWeightKg": None}
+    # Stale plan: 3 weeks of 5 h rides on Monday.
+    PLAN = {"weeks": [{"weekStart": ws, "phase": "Base", "sessions": [
+        {"day": "Mon", "disc": "bike", "title": "Long", "detail": "", "mins": 300, "zone": 2}]}
+        for ws in ("2027-01-04", "2027-01-11", "2027-01-18")]}
+
+    def test_live_schedule_wins_then_plan_fallback(self):
+        schedule = [
+            # week 1: a single 60-min Z4 run on Wednesday (plan said 5 h ride)
+            {"id": "a", "kind": "single", "activityType": "Run", "zone": 4, "durationMin": 60, "date": "2027-01-06"},
+            # week 2: nothing (rest week inside the live span)
+            # week 3 doesn't exist live beyond... a recurring Tue swim covering only week 1
+            {"id": "b", "kind": "recurring", "activityType": "Swim", "zone": 2, "durationMin": 45,
+             "daysOfWeek": [2], "startDate": "2027-01-04", "endDate": "2027-01-10"},
+            {"id": "c", "kind": "single", "activityType": "Ride", "zone": 2, "durationMin": 90, "date": "2027-01-12"},
+        ]
+        weeks, info = ic.live_plan_weeks(schedule, [("road_to_placid", self.PLAN)], "2027-01-04")
+        self.assertEqual(info["liveThrough"], "2027-01-11")
+        self.assertEqual(info["fallbackSources"], ["road_to_placid"])
+        self.assertEqual([w["source"] for w in weeks], ["schedule", "schedule", "road_to_placid"])
+        self.assertEqual(weeks[0]["phase"], "Base")  # phase label borrowed from the plan
+        proj = ic.project_plan([{"weeks": weeks}], self.CAL, self.ATH)
+        self.assertEqual(proj[0]["plannedHours"], 1.8)   # 60 + 45 min, not the plan's 5 h
+        self.assertEqual(proj[1]["plannedHours"], 1.5)
+        self.assertEqual(proj[2]["plannedHours"], 5.0)   # fallback week from the plan file
+
+    def test_empty_week_inside_live_span_is_rest_not_fallback(self):
+        schedule = [
+            {"id": "a", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 60, "date": "2027-01-04"},
+            {"id": "b", "kind": "single", "activityType": "Run", "zone": 2, "durationMin": 60, "date": "2027-01-18"},
+        ]
+        weeks, _ = ic.live_plan_weeks(schedule, [("p", self.PLAN)], "2027-01-04")
+        self.assertEqual(weeks[1]["source"], "schedule")
+        self.assertEqual(weeks[1]["sessions"], [])
+
+    def test_no_live_sessions_falls_back_entirely(self):
+        weeks, info = ic.live_plan_weeks([], [("p", self.PLAN)], "2027-01-04")
+        self.assertIsNone(info["liveThrough"])
+        self.assertEqual([w["source"] for w in weeks], ["p", "p", "p"])
+
+    def test_race_entry_skips_day_and_tapers(self):
+        schedule = [
+            {"id": "r", "kind": "race", "activityType": "Other", "raceDate": "2027-01-10", "taperDays": 7,
+             "durationMin": 300, "notes": "Thing 70.3"},
+            {"id": "s", "kind": "recurring", "activityType": "Ride", "zone": 2, "durationMin": 100,
+             "daysOfWeek": [0, 1, 2, 3, 4, 5, 6], "startDate": "2027-01-04", "endDate": "2027-01-10"},
+        ]
+        weeks, _ = ic.live_plan_weeks(schedule, [], "2027-01-04")
+        mins = {s["day"]: s["mins"] for s in weeks[0]["sessions"] if s["disc"]}
+        self.assertEqual(mins["Mon"], round(100 * (0.4 + 0.6 * 5 / 6)))  # 6 days out
+        self.assertEqual(mins["Sat"], 40)                               # race eve: volume floor
+        proj = ic.project_plan([{"weeks": weeks}], self.CAL, self.ATH)[0]
+        self.assertEqual(len(proj["raceDays"]), 1)
+        self.assertEqual(proj["daysCounted"], 6)
+
+    def test_today_drops_elapsed_days(self):
+        schedule = [{"id": "a", "kind": "single", "activityType": "Ride", "zone": 2, "durationMin": 120, "date": "2027-01-04"},
+                    {"id": "b", "kind": "single", "activityType": "Ride", "zone": 2, "durationMin": 60, "date": "2027-01-08"}]
+        weeks, _ = ic.live_plan_weeks(schedule, [], "2027-01-04")
+        wk = ic.project_plan([{"weeks": weeks}], self.CAL, self.ATH, today=ic.s2d("2027-01-07"))[0]
+        self.assertEqual(wk["daysCounted"], 4)
+        self.assertEqual(wk["plannedHours"], 1.0)
+
+    def test_skip_dates_and_open_ended_recurring(self):
+        schedule = [{"id": "a", "kind": "recurring", "activityType": "Run", "zone": 2, "durationMin": 30,
+                     "daysOfWeek": [1], "startDate": "2027-01-04", "endDate": None, "skipDates": ["2027-01-11"]}]
+        weeks, info = ic.live_plan_weeks(schedule, [], "2027-01-04", "2027-01-25")
+        self.assertEqual(info["liveThrough"], "2027-01-25")
+        self.assertEqual([len(w["sessions"]) for w in weeks], [1, 0, 1, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

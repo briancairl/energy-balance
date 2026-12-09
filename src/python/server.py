@@ -41,9 +41,10 @@ IronMan mode (optional, profile.ironmanMode — toggled in Setup -> Goal):
   filter over the weigh-ins, regularized toward the current profile). The
   result lives in the `ironman-calibration` store key.
     POST /api/ironman/calibrate   re-fit now and save (via update_store)
-    GET  /api/ironman/projection  weekly calibrated kcal/carb demand for every
-                                  week of the plan files in
-                                  configs/schedule_sources/ (read-only;
+    GET  /api/ironman/projection  weekly calibrated kcal/carb demand per week
+                                  of the live training-schedule, falling back
+                                  to configs/schedule_sources/ plan files past
+                                  its last session (read-only;
                                   ?from=&to= week-start bounds)
   CLI: python3 src/python/ironman_calibrate.py --store secrets/app_store.json
        [--plan configs/schedule_sources/<plan>.json] [--out out.json]
@@ -1358,39 +1359,57 @@ class Handler(BaseHTTPRequestHandler):
             store = load_store()
             return self._send_json({"key": key, "value": store.get(key)})
 
-        # IronMan mode's whole-plan forward projection. Reads the plan files
-        # in schedule_sources/ directly (schedule_sync only imports 8 weeks of
-        # sessions into training-schedule, which is far short of a full IM
-        # build). Read-only: uses the saved `ironman-calibration` if there is
-        # one, else fits on the fly without saving it.
+        # IronMan mode's whole-plan forward projection. Follows the live
+        # `training-schedule` (what the Schedule tab / Training designer
+        # edit) week by week, and falls back to the plan files in
+        # schedule_sources/ only for weeks past the last scheduled session
+        # (schedule_sync imports just ~8 weeks of a plan, far short of a full
+        # IM build). Read-only: uses the saved `ironman-calibration` if there
+        # is one, else fits on the fly without saving it.
         #   ?from=YYYY-MM-DD&to=YYYY-MM-DD  (week-start bounds; default: this
-        #   week's Monday .. end of plan)
+        #   week's Monday .. end of schedule/plan)
         if path == "/api/ironman/projection":
             store = load_store()
             plans = load_schedule_source_plans()
-            if not plans:
-                return self._send_json({"weeks": [], "sources": [], "error": "no plan files in schedule_sources/"})
+            schedule = store.get("training-schedule") or []
+            if not plans and not schedule:
+                return self._send_json({"weeks": [], "sources": [], "error": "no training schedule or plan files in schedule_sources/"})
+            plan_dicts = [p for _, p in plans]
             calibration = store.get("ironman-calibration")
             saved = bool(calibration)
             if not calibration:
-                calibration = ironman_calibrate.run_calibration(store, [p for _, p in plans])
+                calibration = ironman_calibrate.run_calibration(store, plan_dicts)
             today = datetime.now().date()
             start = qs.get("from", [None])[0] or (today - timedelta(days=today.weekday())).isoformat()
             end = qs.get("to", [None])[0]
             if (start and not DATE_RE.match(start)) or (end and not DATE_RE.match(end)):
                 return self._send_json({"error": "from/to must be YYYY-MM-DD"}, 400)
-            plan_dicts = [p for _, p in plans]
+            live_weeks, info = ironman_calibrate.live_plan_weeks(schedule, plans, start, end)
             athlete = ironman_calibrate.athlete_inputs(store, plan_dicts)
-            weeks = ironman_calibrate.project_plan(plan_dicts, calibration, athlete, start, end)
-            races = []
+            weeks = ironman_calibrate.project_plan([{"weeks": live_weeks}], calibration, athlete, start, end, today=today)
+            # Races: the live schedule's race entries first (they're what
+            # taper/carb-load use), then any plan-file race the schedule
+            # doesn't already have, by date or by name (schedule_sync moves
+            # a renamed-date race rather than duplicating it, so a stale
+            # plan date for the same race must not reappear here).
+            live_races = [e for e in schedule if isinstance(e, dict) and e.get("kind") == "race" and e.get("raceDate")]
+            seen_dates = {e["raceDate"] for e in live_races}
+            seen_names = {(e.get("notes") or "").strip().lower() for e in live_races} - {""}
+            races = [{"date": e["raceDate"], "name": e.get("notes") or "Race", "id": e.get("id")}
+                     for e in live_races if e["raceDate"] >= start]
             for _, p in plans:
                 for r in (p.get("meta") or {}).get("races", []):
-                    if r.get("date") and r["date"] >= start and r not in races:
-                        races.append({"date": r["date"], "name": r.get("name"), "id": r.get("id")})
+                    name = (r.get("name") or "").strip().lower()
+                    if not r.get("date") or r["date"] < start or r["date"] in seen_dates or name in seen_names:
+                        continue
+                    races.append({"date": r["date"], "name": r.get("name"), "id": r.get("id")})
+                    seen_dates.add(r["date"])
             return self._send_json({
                 "weeks": weeks,
                 "races": sorted(races, key=lambda r: r["date"]),
-                "sources": [tag for tag, _ in plans],
+                "sources": (["training schedule"] if info["liveThrough"] else []) + info["fallbackSources"],
+                "liveThrough": info["liveThrough"],
+                "fallbackSources": info["fallbackSources"],
                 "calibrationSaved": saved,
                 "calibrationFittedAt": calibration.get("fittedAt"),
                 "weightKg": athlete["weightKg"],

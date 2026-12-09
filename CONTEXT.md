@@ -421,12 +421,20 @@ the lock, and only the single-key write is locked):
   Kalman weight trend (`imWeightTrend`, warn when falling faster than 0.3%/wk), and today's remaining
   kcal/carbs/protein. Shown in `IronmanPanel` on the Dashboard.
 
-**Whole-plan projection**: `GET /api/ironman/projection` reads every plan-shaped
-`configs/schedule_sources/*.json` directly. The newest file (by mtime) wins for any week two files
-both cover. It is needed because `training-schedule` only ever holds ~8 weeks. The endpoint returns per-week mean
-demand/target/carbs/fat and the peak day, uses each session's `zone` when present (else
-`classify_zone`), and excludes race-titled sessions from the averages. It is read-only and fits on the
-fly if no calibration is saved yet. Rendered by `IronmanProjection`.
+**Whole-plan projection**: `GET /api/ironman/projection` follows the live `training-schedule`
+store key (what the Schedule tab and Training designer edit), not the plan files.
+`ironman_calibrate.live_plan_weeks()` expands it into Monday-start plan-shaped weeks, mirroring
+`getScheduledSessionsForDate` (singles, recurring `daysOfWeek`/date range/`skipDates`) and
+`getTaperState`'s volume scaling; race entries drop their day from the averages; "Other" sessions
+have no calibrated cost and are left out (same as `IM_DISC`). Every week from the start through the
+last week holding a live session comes from the schedule (an empty week in that span is a rest week,
+not a gap). Weeks after that fall back to the plan-shaped `configs/schedule_sources/*.json` files
+(newest by mtime wins a week), tagged `source: <file>` and dimmed in the UI; with no plan week either,
+the week is left out. This fallback exists because schedule_sync only imports ~8 weeks of a plan.
+The current week averages only today onward (the importer drops a plan's past singles). The endpoint
+returns per-week mean demand/target/carbs/fat and the peak day, plus `liveThrough` and
+`fallbackSources`. It is read-only and fits on the fly if no calibration is saved yet. Rendered by
+`IronmanProjection`.
 
 **Plan import additions** (`schedule_sync.py`): a session's own `zone` (int 1–5) wins over
 `classify_zone`. An optional `fuel` ({carbGPerH, fluidMlPerH, sodiumMgPerH}) and `key: true` are carried

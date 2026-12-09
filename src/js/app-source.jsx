@@ -6549,21 +6549,27 @@ function IronmanPanel({ status, units }) {
 }
 
 // Whole-plan weekly projection (GET /api/ironman/projection): calibrated
-// kcal and carb demand per plan week through race day.
+// kcal and carb demand per week through race day. Weeks follow the live
+// training schedule; weeks past its last session fall back to a plan file
+// in schedule_sources/ (w.source = that file's name) and are shown dimmed.
 function IronmanProjection({ projection, error }) {
   const weeks = (projection && projection.weeks) || [];
   if (!weeks.length) {
-    return <div className="card" style={{ padding: 20, fontSize: 12.5, color: dim }}>Plan projection: {error || "no plan weeks found in schedule_sources/."}</div>;
+    return <div className="card" style={{ padding: 20, fontSize: 12.5, color: dim }}>Plan projection: {error || "no scheduled sessions or plan weeks to project."}</div>;
   }
   const data = weeks.map((w) => ({ ...w, label: w.weekStart.slice(5) }));
   const width = Math.max(data.length * 34, 600);
   const raceSet = new Set((projection.races || []).map((r) => r.date));
+  const fallback = projection.fallbackSources || [];
+  const isFallback = (w) => w.source && w.source !== "schedule";
   return (
     <div className="card" style={{ padding: "20px 20px 12px" }}>
       <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" }}>Plan projection — calibrated demand per week</div>
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 12, padding: "0 4px" }}>
-        Mean kcal/day (bars) and carbs g/kg/day (line) for each plan week, from {projection.sources?.join(", ")}. Race days are left out of
-        the averages. Weekly figures use today's weight ({fmt(projection.weightKg, 1)} kg).
+        Mean kcal/day (bars) and carbs g/kg/day (line) for each week of your training schedule
+        {projection.liveThrough ? ` (through the week of ${projection.liveThrough})` : " (nothing scheduled yet)"}
+        {fallback.length > 0 && <>; later weeks come from the plan file{fallback.length > 1 ? "s" : ""} {fallback.join(", ")} and are shown dimmed</>}.
+        Race days and the days of this week already gone are left out of the averages. Weekly figures use today's weight ({fmt(projection.weightKg, 1)} kg).
       </div>
       <div style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
         <ComposedChart width={width} height={240} data={data} margin={{ top: 4, right: 12, left: -6, bottom: 0 }}>
@@ -6572,19 +6578,22 @@ function IronmanProjection({ projection, error }) {
           <YAxis yAxisId="kcal" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
           <YAxis yAxisId="gkg" orientation="right" domain={[0, 12]} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
           <Tooltip content={<CustomTooltip />} />
-          <Bar yAxisId="kcal" dataKey="targetKcalPerDay" name="Target kcal/day" fill={panel2} stroke={cyan} strokeWidth={1} radius={[2, 2, 0, 0]} />
+          <Bar yAxisId="kcal" dataKey="targetKcalPerDay" name="Target kcal/day" fill={panel2} stroke={cyan} strokeWidth={1} radius={[2, 2, 0, 0]}>
+            {data.map((w) => <Cell key={w.weekStart} fillOpacity={isFallback(w) ? 0.35 : 1} strokeOpacity={isFallback(w) ? 0.35 : 1} strokeDasharray={isFallback(w) ? "3 2" : undefined} />)}
+          </Bar>
           <Line yAxisId="gkg" type="monotone" dataKey="carbGPerKg" name="Carbs g/kg/day" stroke={mint} strokeWidth={2} dot={false} />
           <ReferenceLine yAxisId="kcal" y={6500} stroke={coral} strokeDasharray="4 3" />
         </ComposedChart>
       </div>
       <div style={{ maxHeight: 320, overflow: "auto", marginTop: 12 }}>
         <table className="data">
-          <thead><tr><th>Week</th><th>Phase</th><th>Hours</th><th>Demand kcal/d</th><th>Target kcal/d</th><th>Peak day</th><th>Carbs g/d</th><th>g/kg</th><th>Fat g/d</th></tr></thead>
+          <thead><tr><th>Week</th><th>Phase</th><th>From</th><th>Hours</th><th>Demand kcal/d</th><th>Target kcal/d</th><th>Peak day</th><th>Carbs g/d</th><th>g/kg</th><th>Fat g/d</th></tr></thead>
           <tbody>
             {weeks.map((w) => (
-              <tr key={w.weekStart}>
+              <tr key={w.weekStart} style={isFallback(w) ? { opacity: 0.55 } : undefined}>
                 <td>{w.weekStart}{w.raceDays && w.raceDays.length ? ` 🏁` : ""}</td>
                 <td style={{ color: dim }}>{w.phase}</td>
+                <td style={{ color: dim }}>{isFallback(w) ? w.source : "schedule"}</td>
                 <td>{fmt(w.plannedHours, 1)}</td>
                 <td style={{ color: dim }}>{fmt(w.demandKcalPerDay)}</td>
                 <td style={{ color: cyan, fontWeight: 600 }}>{fmt(w.targetKcalPerDay)}</td>

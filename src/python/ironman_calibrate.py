@@ -68,6 +68,15 @@ STRAVA_TYPE_TO_DISC = {
     "WeightTraining": "Strength", "Workout": "Strength", "Crossfit": "Strength",
 }
 PLAN_DISC_TO_DISC = {"swim": "Swim", "bike": "Ride", "run": "Run", "strength": "Strength"}
+# Live training-schedule activityType -> plan discipline. "Other" has no
+# calibrated session cost (same as the app's IM_DISC), so it's left out.
+SCHEDULE_TYPE_TO_PLAN_DISC = {"Swim": "swim", "Ride": "bike", "Run": "run", "Strength": "strength"}
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+# Mirrors app-source.jsx TAPER_VOLUME_FLOOR (getTaperState).
+TAPER_VOLUME_FLOOR = 0.4
+# How far ahead to look for live sessions when nothing else bounds the
+# projection (no `end`, no races, no plan files).
+LIVE_HORIZON_WEEKS = 52
 
 # Intensity proxy -> zone bands (upper bounds), and the reference proxy value
 # a plan session LABELLED with that zone averages over its whole duration
@@ -709,9 +718,16 @@ def day_carb_g_per_kg(sessions_for_day, costs, k_scale):
     return max(ioc_carb_g_per_kg(mins, avg_if), carb_g_per_kg_for_load(kcal)), kcal
 
 
-def project_plan(plans, calibration, athlete, start=None, end=None):
+def project_plan(plans, calibration, athlete, start=None, end=None, today=None):
     """Weekly projection from plan JSON(s). Returns list of week dicts.
-    Uses the latest athlete weight throughout (no projected weight drift)."""
+    Uses the latest athlete weight throughout (no projected weight drift).
+
+    Each week may carry a "source" (echoed back) — live_plan_weeks() tags
+    weeks expanded from the live training-schedule vs plan-file fallbacks.
+    With `today`, days before it are left out of that week's averages: the
+    live schedule drops a plan's past single sessions, so the current week's
+    elapsed days would otherwise read as rest days."""
+    today_s = d2s(today) if today else None
     costs = calibration["sessionCost"]
     eb = calibration["energyBalance"]
     neat = eb["neat"]
@@ -747,26 +763,35 @@ def project_plan(plans, calibration, athlete, start=None, end=None):
         race_days = []
         planned_min = 0
         for s in weeks[ws]["sessions"]:
-            disc = PLAN_DISC_TO_DISC.get(s.get("disc"))
             mins = fnum(s.get("mins"), 0) or 0
-            if not disc or mins <= 0:
+            if mins <= 0:
                 continue
             try:
-                di = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].index(s["day"])
+                di = DAY_NAMES.index(s["day"])
             except (KeyError, ValueError):
                 continue
-            zone = s.get("zone") if isinstance(s.get("zone"), int) else classify_zone(s["disc"], s.get("title", ""), s.get("detail", ""))
             if (s.get("title") or "").upper().startswith("RACE"):
                 # Race day itself is excluded from the weekly averages (the
-                # app's race entry + carb-load logic handles it).
+                # app's race entry + carb-load logic handles it). Checked
+                # before the discipline so a race entry with no plan
+                # discipline (the live schedule's "Other") still counts.
                 race_days.append({"day": s["day"], "title": s["title"], "mins": mins})
                 continue
+            disc = PLAN_DISC_TO_DISC.get(s.get("disc"))
+            if not disc:
+                continue
+            if today_s and d2s(s2d(ws) + dt.timedelta(days=di)) < today_s:
+                continue
+            zone = s.get("zone") if isinstance(s.get("zone"), int) else classify_zone(s["disc"], s.get("title", ""), s.get("detail", ""))
             planned_min += mins
             days[di].append((disc, zone, mins))
+        race_idx = {DAY_NAMES.index(r["day"]) for r in race_days}
         dem, carbs, gkg, sess, tgt, fats = [], [], [], [], [], []
         for i in range(7):
-            if race_days and any(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].index(r["day"]) == i for r in race_days):
+            if i in race_idx:
                 continue  # race day itself is excluded from the weekly average
+            if today_s and d2s(s2d(ws) + dt.timedelta(days=i)) < today_s:
+                continue  # already elapsed (see docstring)
             g, skcal = day_carb_g_per_kg(days[i], costs, k)
             d = neat * bmr + skcal
             # Same macro bookkeeping as the app: fat fills the remainder,
@@ -786,7 +811,8 @@ def project_plan(plans, calibration, athlete, start=None, end=None):
         target = sum(tgt) / n
         carb_kcal_share = avg_carb * 4 / target if target else None
         out.append({
-            "weekStart": ws, "phase": wk.get("phase"), "plannedHours": round(planned_min / 60, 1),
+            "weekStart": ws, "phase": wk.get("phase"), "source": wk.get("source"),
+            "daysCounted": len(dem), "plannedHours": round(planned_min / 60, 1),
             "planTotalHours": wk.get("totalHours"),
             "sessionKcalPerDay": round(sum(sess) / n),
             "demandKcalPerDay": round(avg_dem), "targetKcalPerDay": round(target),
@@ -800,6 +826,140 @@ def project_plan(plans, calibration, athlete, start=None, end=None):
             "raceDays": race_days,
         })
     return out
+
+
+def _js_weekday(d):
+    """Python date -> the app's daysOfWeek numbering (0 = Sun .. 6 = Sat)."""
+    return (d.weekday() + 1) % 7
+
+
+def scheduled_sessions_for_date(schedule, date_s):
+    """Mirror of app-source.jsx getScheduledSessionsForDate: the non-race
+    entries (single or recurring) that fall on date_s."""
+    out = []
+    wd = None
+    for e in schedule:
+        kind = e.get("kind")
+        if kind == "race":
+            continue
+        if kind == "single":
+            if e.get("date") == date_s:
+                out.append(e)
+            continue
+        if wd is None:
+            wd = _js_weekday(s2d(date_s))
+        if wd not in (e.get("daysOfWeek") or []):
+            continue
+        if not e.get("startDate") or date_s < e["startDate"]:
+            continue
+        if e.get("endDate") and date_s > e["endDate"]:
+            continue
+        if date_s in (e.get("skipDates") or []):
+            continue
+        out.append(e)
+    return out
+
+
+def taper_volume_factor(races, date_s):
+    """Mirror of app-source.jsx getTaperState's volume factor (1.0 outside a
+    taper window). races: race entries sorted by raceDate."""
+    race = next((r for r in races if r["raceDate"] >= date_s), None)
+    if not race or not race.get("taperDays"):
+        return 1.0
+    taper = int(race["taperDays"])
+    to_race = (s2d(race["raceDate"]) - s2d(date_s)).days
+    if to_race <= 0 or to_race > taper:
+        return 1.0
+    progress = (to_race - 1) / (taper - 1) if taper > 1 else 0.0
+    return TAPER_VOLUME_FLOOR + (1 - TAPER_VOLUME_FLOOR) * progress
+
+
+def schedule_week(schedule, races, ws):
+    """One Monday-start week of the live training-schedule in plan-week shape
+    ({weekStart, sessions: [{day, disc, mins, zone, title}]}). Race entries
+    become "RACE — ..." sessions so project_plan drops their day; durations
+    get the app's taper scaling. Returns (week, n_training_sessions)."""
+    sessions, n = [], 0
+    race_by_date = {r["raceDate"]: r for r in races}
+    for i in range(7):
+        ds = d2s(s2d(ws) + dt.timedelta(days=i))
+        race = race_by_date.get(ds)
+        if race:
+            sessions.append({"day": DAY_NAMES[i], "disc": None, "mins": fnum(race.get("durationMin"), 0) or 1,
+                             "title": f"RACE — {race.get('notes') or 'race'}"})
+        factor = taper_volume_factor(races, ds)
+        for e in scheduled_sessions_for_date(schedule, ds):
+            mins = fnum(e.get("durationMin"), 0) or 0
+            disc = SCHEDULE_TYPE_TO_PLAN_DISC.get(e.get("activityType"))
+            n += 1  # counts toward "the schedule covers this week" even if unmodelled (Other)
+            if not disc or mins <= 0:
+                continue
+            z = e.get("zone")
+            try:
+                z = min(5, max(1, int(z)))
+            except (TypeError, ValueError):
+                z = 2
+            sessions.append({"day": DAY_NAMES[i], "disc": disc, "mins": round(mins * factor),
+                             "zone": z, "title": e.get("notes") or e.get("activityType") or ""})
+    return {"weekStart": ws, "sessions": sessions}, n
+
+
+def live_plan_weeks(schedule, plans, start, end=None):
+    """Plan-shaped weeks for project_plan, taken from the live
+    `training-schedule` store key, falling back to plan files for weeks the
+    schedule doesn't reach.
+
+    plans: [(tag, plan_dict)] oldest -> newest (a later file wins a week).
+    Weeks from `start` through the last week holding any live session come
+    from the schedule (an empty week in that span is a genuine rest week,
+    not a gap). Weeks after it fall back to the newest plan file that has
+    them, tagged with that file's name; with no plan week either, the week
+    is left out. A live week borrows the plan's `phase` label when a plan
+    covers it. Returns (weeks, info) with info = {liveThrough, fallbackSources}.
+    """
+    schedule = [e for e in (schedule or []) if isinstance(e, dict)]
+    races = sorted((e for e in schedule if e.get("kind") == "race" and e.get("raceDate")),
+                   key=lambda r: r["raceDate"])
+    plan_weeks = {}
+    for tag, plan in plans or []:
+        for wk in plan.get("weeks", []):
+            ws = wk.get("weekStart")
+            if ws:
+                plan_weeks[ws] = (tag, wk)
+    start = d2s(week_start(s2d(start)))
+    if end:
+        horizon = d2s(week_start(s2d(end)))
+    else:
+        candidates = [ws for ws in plan_weeks]
+        candidates += [d2s(week_start(s2d(r["raceDate"]))) for r in races]
+        candidates += [d2s(week_start(s2d(e["date"]))) for e in schedule
+                       if e.get("kind") == "single" and e.get("date")]
+        candidates += [d2s(week_start(s2d(e["endDate"]))) for e in schedule
+                       if e.get("kind") not in ("race", "single") and e.get("endDate")]
+        if any(e.get("kind") not in ("race", "single") and not e.get("endDate") for e in schedule):
+            candidates.append(d2s(s2d(start) + dt.timedelta(weeks=LIVE_HORIZON_WEEKS)))
+        horizon = max([c for c in candidates if c >= start], default=start)
+    live, live_through = {}, None
+    ws = start
+    while ws <= horizon:
+        wk, n = schedule_week(schedule, races, ws)
+        live[ws] = wk
+        if n:
+            live_through = ws
+        ws = d2s(s2d(ws) + dt.timedelta(weeks=1))
+    out, fallback = [], []
+    for ws in sorted(live):
+        plan = plan_weeks.get(ws)
+        if live_through and ws <= live_through:
+            wk = dict(live[ws], source="schedule")
+            if plan:
+                wk["phase"] = plan[1].get("phase")
+            out.append(wk)
+        elif plan:
+            out.append(dict(plan[1], weekStart=ws, source=plan[0]))
+            if plan[0] not in fallback:
+                fallback.append(plan[0])
+    return out, {"liveThrough": live_through, "fallbackSources": fallback}
 
 
 # ------------------------------------------------------------- driver

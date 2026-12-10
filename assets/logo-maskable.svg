@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Fourth Discipline: four bars leaning forward. Three teal (swim, bike, run)
+       and the fourth in amber (fuel, the fourth discipline). Variant: maskable.
+       Regenerate the PNG set with `node assets/render_icons.js` (see CONTEXT.md). -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#161D20"/><stop offset="100%" stop-color="#0B0F11"/>
+    </linearGradient>
+    <linearGradient id="fuel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0B458"/><stop offset="55%" stop-color="#E8A33D"/><stop offset="100%" stop-color="#E1604D"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="0" fill="url(#bg)"/>
+  <g transform="translate(256 256) scale(0.84) translate(-256 -256)">
+    <rect x="102.0" y="136.0" width="56" height="240" rx="22.4" fill="#4FD1D9" transform="translate(130.0 256) skewX(-16) translate(-130.0 -256)"/><!-- swim -->
+    <rect x="186.0" y="136.0" width="56" height="240" rx="22.4" fill="#3AA8B0" transform="translate(214.0 256) skewX(-16) translate(-214.0 -256)"/><!-- bike -->
+    <rect x="270.0" y="136.0" width="56" height="240" rx="22.4" fill="#2B8A92" transform="translate(298.0 256) skewX(-16) translate(-298.0 -256)"/><!-- run -->
+    <rect x="354.0" y="136.0" width="56" height="240" rx="22.4" fill="url(#fuel)" transform="translate(382.0 256) skewX(-16) translate(-382.0 -256)"/><!-- fuel -->
+  </g>
+</svg>

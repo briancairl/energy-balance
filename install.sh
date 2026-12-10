@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs energy-balance as a Docker service that starts on host boot.
+# Installs Fourth Discipline as a Docker service that starts on host boot.
 #
 #   ./install.sh              build (or rebuild) the image, (re)start the
 #                             container, and register the boot-time service
@@ -155,7 +155,7 @@ if has_systemd; then
   [ -n "$COMPOSE_ARGS" ] && COMPOSE_ARGS=" $COMPOSE_ARGS"
 
   UNIT_CONTENT="[Unit]
-Description=energy-balance (docker compose)
+Description=Fourth Discipline (docker compose)
 Requires=docker.service
 After=docker.service network-online.target
 Wants=network-online.target
@@ -188,7 +188,7 @@ WantedBy=multi-user.target
   # Runs as root so it can always reach the Docker daemon; update.sh drops to
   # the checkout's owner for the git steps.
   UPDATE_SERVICE_CONTENT="[Unit]
-Description=energy-balance: pull origin/main and rebuild if it moved
+Description=Fourth Discipline: pull origin/main and rebuild if it moved
 Requires=docker.service
 After=docker.service network-online.target
 
@@ -199,7 +199,7 @@ ExecStart=${APP_DIR}/update.sh
 TimeoutStartSec=0
 "
   UPDATE_PATH_CONTENT="[Unit]
-Description=energy-balance: watch for in-app update requests
+Description=Fourth Discipline: watch for in-app update requests
 
 [Path]
 PathExists=${APP_DIR}/caches/update_request.json

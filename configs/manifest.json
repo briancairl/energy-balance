@@ -1,7 +1,7 @@
 {
-  "name": "Energy Balance",
-  "short_name": "Energy Balance",
-  "description": "Training demand vs. fuel intake for endurance athletes",
+  "name": "Fourth Discipline",
+  "short_name": "4th Discipline",
+  "description": "Training, scheduling and fuelling for endurance athletes: swim, bike, run, fuel",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0F1416",

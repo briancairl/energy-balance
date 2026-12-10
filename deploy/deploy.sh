@@ -120,7 +120,7 @@ startup_log() {
   local since_arg=""
   [ -n "${1:-}" ] && since_arg="--since $1"
   { rsh "$RCOMPOSE logs --no-log-prefix --no-color $since_arg energy-balance 2>/dev/null" || true; } \
-    | awk '/Energy Balance server running/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }'
+    | awk '/(Fourth Discipline|Energy Balance) server running/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }'
 }
 
 # Waits (up to ~60s — `tailscale cert` can take a while) for the server to

@@ -1,5 +1,5 @@
 
-const { useState, useEffect, useMemo, useCallback, useRef } = React;
+const { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } = React;
 const {
   ComposedChart, Bar, Line, Cell, XAxis, YAxis, CartesianGrid, Tooltip,
   ReferenceLine, ResponsiveContainer,
@@ -2684,6 +2684,7 @@ function App() {
         .modal-body table.data thead th { position: sticky; top: 0; background: ${panel}; z-index: 1; }
         .cal-week .cal-chip-text { display: inline !important; }
         .cal-week .cal-chip-emoji { display: none !important; }
+        .cal-week .cal-chip-wrap:has(.cal-chip-kcal) > div:first-child { padding-right: 20px !important; }
         @media (max-width: 700px) { .cal-week .chip-del { display: flex; } }
         .subtab { padding: 7px 14px; border-radius: 4px; font-size: 12.5px; font-weight: 600; cursor: pointer; border: 1px solid ${line}; background: transparent; color: ${dim}; }
         .subtab.active { background: ${panel2}; color: ${cyan}; border-color: ${cyan}; }
@@ -5335,10 +5336,13 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     const expectedKcal = costs.reduce((sum, c) => sum + c.kcal, 0);
     const expectedPersonal = costs.filter((c) => c.personalized).length;
     const actualKcal = dayActuals.reduce((sum, a) => sum + a.kcal, 0);
+    // Per-session cost for the Week view's chips, keyed by the planned item
+    // itself (matchDayActivities hands back the same objects in its pairs).
+    const costByPlanned = new Map(plannedItems.map((p, i) => [p, costs[i]]));
 
     calendarDays.push({
       key, date: d, sessions, taper, race: raceToday, carbLoad, pairs, extras, dayActuals,
-      expectedKcal, actualKcal, expectedPersonal, expectedCount: costs.length,
+      expectedKcal, actualKcal, expectedPersonal, expectedCount: costs.length, costByPlanned,
     });
   }
   const todayKey = toLocalISODate(new Date());
@@ -5408,6 +5412,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <span style={{ color: cyan }}>expected</span> / <span style={{ color: amber }}>actual</span> kcal burned
               {rt && <> · expected uses your personal burn rates where they're accurate</>}
+              {isWeekView && <> · per session: ~ estimated{rt && <>, * personal rate</>}</>}
             </span>
           )}
         </div>
@@ -5440,6 +5445,21 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
             const isPast = day.key < todayKey;
             const isFirstOfMonth = day.date.getDate() === 1;
 
+            // Week view only (month cells are too narrow): each session's
+            // calories, estimated (~) for a planned one — the same per-session
+            // cost the day's expected total adds up — and as synced for an
+            // actual one.
+            const showSessionKcal = isWeekView && showCalories;
+            function kcalBadge(kcal, estimated, personalized) {
+              if (!showSessionKcal || !(kcal > 0)) return null;
+              return (
+                <span className="cal-chip-kcal"
+                  title={estimated ? `Estimated ${Math.round(kcal)} kcal${personalized ? " (your personal burn rate)" : ""}` : `${Math.round(kcal)} kcal burned`}
+                  style={{ marginLeft: "auto", paddingLeft: 6, fontFamily: mono, fontWeight: 600, whiteSpace: "nowrap", flexShrink: 0, opacity: 0.85 }}>
+                  {estimated ? "~" : ""}{Math.round(kcal)} kcal{personalized ? "*" : ""}
+                </span>
+              );
+            }
             function plannedChip(planned, i, isGroup) {
               return (
                 <div key={`p${i}`} className="cal-chip-wrap"
@@ -5468,6 +5488,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                     <span className="cal-chip-text">{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.notes || planned.activityType}</span>
                     <span className="cal-chip-emoji">🏆</span>
                     {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
+                    {(() => { const c = day.costByPlanned.get(planned); return c ? kcalBadge(c.kcal, true, c.personalized) : null; })()}
                   </div>
                 );
               }
@@ -5493,6 +5514,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   {isPreloadWorthy(planned) && <Icon path={ICONS.flame} size={9} color={ink} />}
                   {planned.stackOnActuals && <span title="Counted on the dashboard before it syncs, on top of the day's other workouts" style={{ display: "flex" }}><Icon path={ICONS.plus} size={9} color={ink} /></span>}
                   {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
+                  {(() => { const c = day.costByPlanned.get(planned); return c ? kcalBadge(c.kcal, true, c.personalized) : null; })()}
                 </div>
               );
             }
@@ -5522,6 +5544,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   <span className="cal-chip-text">{actual.activityType} · {actual.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[actual.activityType] || "🎯"}</span>
                   {manual && <Icon path={ICONS.pencil} size={8} color={color} />}
+                  {kcalBadge(actual.kcal, false, false)}
                 </div>
               );
             }
@@ -6206,7 +6229,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
               <XAxis dataKey="wk" interval={0} axisLine={{ stroke: line }} tickLine={false}
                 tick={<DesignerWeekTick step={Math.max(1, Math.ceil(chartWeeks / 10))} raceWeeks={raceWeeks} selWeekSet={selWeekSet} />} />
               <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} unit="h" allowDecimals={false} />
-              <Tooltip content={<DesignerTooltip />} cursor={{ fill: "rgba(127,127,127,0.12)" }} />
+              <Tooltip content={floatingTooltip(<DesignerTooltip />)} cursor={{ fill: "rgba(127,127,127,0.12)" }} />
               {thisWeek >= chartFrom && thisWeek <= chartTo && <ReferenceLine x={thisWeek} stroke={cyan} strokeDasharray="3 3" />}
               {ACTIVITY_TYPES.map((t) => (
                 <Bar key={t} dataKey={t} name={t} stackId="vol" fill={ACTIVITY_COLORS[t]} stroke={panel} strokeWidth={1.5} isAnimationActive={false}>
@@ -6680,7 +6703,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
             {(visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && (
               <YAxis yAxisId="grams" orientation="right" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} label={{ value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 }} />
             )}
-            <Tooltip content={<TargetStackTooltip />} />
+            <Tooltip content={floatingTooltip(<TargetStackTooltip />)} />
             <Bar yAxisId="kcal" dataKey="demand" name="Modeled TDEE (kcal)" fill={panel2} stroke={line} strokeWidth={1} radius={[2, 2, 0, 0]} />
             <Line yAxisId="kcal" type="monotone" dataKey="target" name="Target (kcal)" stroke={cyan} strokeWidth={2} dot={false} strokeDasharray={goalParams.sign !== 0 ? "5 3" : undefined} connectNulls />
             <Line yAxisId="kcal" type="monotone" dataKey="intake" name="Intake (kcal)" stroke={amber} strokeWidth={2.2} dot={{ r: 2.5, fill: amber }} connectNulls />
@@ -6705,7 +6728,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
             <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
             <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
             <ReferenceLine y={0} stroke={dim} />
-            <Tooltip content={<CustomTooltip />} />
+            <Tooltip content={floatingTooltip(<CustomTooltip />)} />
             <Bar dataKey="gap" name="Gap (kcal)" radius={[2, 2, 2, 2]}>
               {rows.map((r, i) => (
                 <Cell key={i} fill={r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint} />
@@ -6739,7 +6762,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
               <CartesianGrid stroke={line} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
               <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} domain={["dataMin - 1", "dataMax + 1"]} />
-              <Tooltip content={<CustomTooltip />} />
+              <Tooltip content={floatingTooltip(<CustomTooltip />)} />
               {visibleWeightSeries.actual && <Line type="monotone" dataKey="weight" name={`Weight (${wUnit})`} stroke={dim} strokeWidth={1} dot={{ r: 2.5, fill: dim }} connectNulls={false} />}
               {visibleWeightSeries.rollingAvg && <Line type="monotone" dataKey="weightTrend" name={`7-day avg (${wUnit})`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />}
               {visibleWeightSeries.target && targetWeightKg !== null && <Line type="monotone" dataKey="targetWeight" name={`Target (${wUnit})`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />}
@@ -6770,7 +6793,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
               <CartesianGrid stroke={line} vertical={false} />
               <XAxis dataKey="label" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} />
               <YAxis tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} width={44} tickFormatter={(v) => fmt(v, 2)} />
-              <Tooltip content={<CustomTooltip />} />
+              <Tooltip content={floatingTooltip(<CustomTooltip />)} />
               <ReferenceLine y={0} stroke={dim} />
               <Line type="monotone" dataKey="actualRate" name={`Actual (${wUnit}/wk)`} stroke={cyan} strokeWidth={2.2} dot={false} connectNulls />
               <Line type="stepAfter" dataKey="goalRate" name={`Goal (${wUnit}/wk)`} stroke={gold} strokeWidth={2} strokeDasharray="6 3" dot={false} connectNulls />
@@ -7084,7 +7107,7 @@ function RaceTrainingProjection({ projection, error }) {
           <XAxis dataKey="label" tick={{ fill: dim, fontSize: 10, fontFamily: mono }} axisLine={{ stroke: line }} tickLine={false} interval={1} />
           <YAxis yAxisId="kcal" tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
           <YAxis yAxisId="gkg" orientation="right" domain={[0, 12]} tick={{ fill: dim, fontSize: 11, fontFamily: mono }} axisLine={false} tickLine={false} />
-          <Tooltip content={<CustomTooltip />} />
+          <Tooltip content={floatingTooltip(<CustomTooltip />)} />
           <Bar yAxisId="kcal" dataKey="targetKcalPerDay" name="Target kcal/day" fill={panel2} stroke={cyan} strokeWidth={1} radius={[2, 2, 0, 0]}>
             {data.map((w) => <Cell key={w.weekStart} fillOpacity={isFallback(w) ? 0.35 : 1} strokeOpacity={isFallback(w) ? 0.35 : 1} strokeDasharray={isFallback(w) ? "3 2" : undefined} />)}
           </Bar>
@@ -7193,6 +7216,50 @@ function FuelingReferencePanel({ fuelingByTier }) {
     </div>
   );
 }
+
+// Chart tooltips render through a portal on document.body, fixed-positioned
+// next to the hovered point, so they are never clipped by the chart's own
+// scroll box (overflow hidden) or its card: a tall tooltip such as the Target
+// stack-up can extend past the chart and still be read in full. Recharts
+// clones `content` with its props (active, payload, label, coordinate…);
+// FloatingTooltip passes them on to the real tooltip element in `children`.
+// Use as <Tooltip content={floatingTooltip(<CustomTooltip />)} />.
+function FloatingTooltip({ children, ...props }) {
+  const anchorRef = useRef(null);
+  const boxRef = useRef(null);
+  const show = !!(props.active && props.payload && props.payload.length);
+  useLayoutEffect(() => {
+    const box = boxRef.current, anchor = anchorRef.current;
+    if (!box || !anchor) return;
+    const chart = anchor.closest(".recharts-wrapper");
+    if (!chart) return;
+    const r = chart.getBoundingClientRect();
+    const c = props.coordinate || { x: 0, y: 0 };
+    const px = r.left + (c.x || 0), py = r.top + (c.y || 0);
+    const w = box.offsetWidth, h = box.offsetHeight, gap = 14, edge = 8;
+    const vw = document.documentElement.clientWidth, vh = window.innerHeight;
+    // Right of the point, flipped to the left when it would run off screen;
+    // vertically centered on it, then kept inside the viewport.
+    let left = px + gap;
+    if (left + w > vw - edge) left = px - gap - w;
+    left = Math.max(edge, Math.min(left, vw - w - edge));
+    const top = Math.max(edge, Math.min(py - h / 2, vh - h - edge));
+    box.style.left = `${left}px`;
+    box.style.top = `${top}px`;
+  });
+  return (
+    <>
+      <span ref={anchorRef} style={{ display: "block", width: 0, height: 0 }} />
+      {show && ReactDOM.createPortal(
+        <div ref={boxRef} style={{ position: "fixed", left: 0, top: 0, zIndex: 1000, pointerEvents: "none" }}>
+          {React.cloneElement(children, props)}
+        </div>,
+        document.body
+      )}
+    </>
+  );
+}
+const floatingTooltip = (el) => <FloatingTooltip>{el}</FloatingTooltip>;
 
 const RATE_SERIES_KEYS = new Set(["actualRate", "goalRate"]);
 function CustomTooltip({ active, payload, label, bare }) {

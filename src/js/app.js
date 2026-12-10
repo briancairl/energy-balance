@@ -496,6 +496,7 @@
       if (o.entry.key === true) e.key = true;
       e.linkId = sessionLinkId(o.entry);
       if (o.entry.followsId) e.followsId = o.entry.followsId;
+      if (o.entry.stackOnActuals === true) e.stackOnActuals = true;
     }
     return e;
   }
@@ -590,6 +591,7 @@
       };
       if (entry.startTime) e.startTime = entry.startTime;
       if (entry.followsId) e.followsId = entry.followsId;
+      if (entry.stackOnActuals === true) e.stackOnActuals = true;
       if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
       out.push(e);
     }
@@ -1648,6 +1650,8 @@
       const stravaSyncedSet = new Set(stravaData.syncedDates);
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
       const sortedWeightKeys = Object.keys(weightLog).sort();
+      const libraryByDate = {};
+      for (const a of getActivityLibrary(stravaData, intervalsData)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
       const days = [];
       const rt = rtModel(profile, rtCal);
       const rtActive = !!(rt && rt.active);
@@ -1713,6 +1717,25 @@
           ifWeightedSum += raceIF * (raceToday.durationMin * 60);
         } else if (stravaSynced) {
           source = "strava";
+        }
+        let stackedKcal = 0;
+        const stackedSessions = [];
+        if ((source === "strava" || source === "intervals") && key >= todayKey && scheduledSessions.some((s) => s.stackOnActuals)) {
+          const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...scheduledSessions] : scheduledSessions;
+          const { pairs } = matchDayActivities(plannedItems, libraryByDate[key] || [], (matchOverrides || {})[key]);
+          for (const { planned: s, actual } of pairs) {
+            if (actual || s.isRace || !s.stackOnActuals) continue;
+            const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
+            const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
+            const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
+            plannedKcalById.set(s.id, cost);
+            exerciseKcal += cost.kcal;
+            epocKcal += cost.kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+            durationSec += s.durationMin * 60;
+            ifWeightedSum += effIF * (s.durationMin * 60);
+            stackedKcal += cost.kcal;
+            stackedSessions.push(s);
+          }
         }
         const durationMin = durationSec / 60;
         const avgIF = durationSec > 0 ? ifWeightedSum / durationSec : 0.5;
@@ -1850,6 +1873,9 @@
           preloadSession,
           borrowedKcal,
           repaidKcal,
+          stackedKcal,
+          stackedSessions,
+          // planned-but-not-yet-synced sessions counted on top of synced ones
           // Every term that sums to this day's Target, in the order the model
           // applies them — the Target vs. intake tooltip renders it as a
           // stack-up. The floor terms are whatever the Race Training under-fueling
@@ -1858,7 +1884,8 @@
           targetStack: {
             bmr: dayBmr,
             neat: baseline - dayBmr,
-            exercise: exerciseKcal,
+            exercise: exerciseKcal - stackedKcal,
+            stacked: stackedKcal,
             epoc: epocKcal,
             fatigue: fatigueBuffer,
             demand,
@@ -1892,7 +1919,7 @@
           // Fueling minimums by effort shape — guidance only, shown whenever
           // the mode is on (personal or standard session costs alike).
           ...rt ? {
-            rtFueling: source === "planned" ? rtSessionFueling(scheduledSessions, (l) => plannedKcalById.get(l.id) || plannedSessionCost(l, l.durationMin, weightForDay, matchedKcalRates, rt), weightForDay, rtGut) : [],
+            rtFueling: source === "planned" || stackedSessions.length ? rtSessionFueling(source === "planned" ? scheduledSessions : stackedSessions, (l) => plannedKcalById.get(l.id) || plannedSessionCost(l, l.durationMin, weightForDay, matchedKcalRates, rt), weightForDay, rtGut) : [],
             rtPlannedPersonal: [...plannedKcalById.values()].filter((v) => v.personalized).length,
             rtPlannedTotal: plannedKcalById.size,
             rtKeySessions: scheduledSessions.filter(rtIsKeySession)
@@ -1900,7 +1927,7 @@
         });
       }
       return days;
-    }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides]);
+    }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides, matchOverrides]);
     useEffect(() => {
       if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
@@ -3462,6 +3489,8 @@
       // "" = not specified
       followsId: "",
       // "" = own start time; else the link id of the session this one starts right after
+      stackOnActuals: false,
+      // count its estimate on top of the day's synced workouts until it's matched (see dailyRows)
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
       taperEnabled: true,
       taperDays: String(DEFAULT_TAPER_DAYS),
@@ -3496,6 +3525,7 @@
       startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime)
     };
     if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
+    if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
     if (form.kind === "race") {
       return {
         kind: "race",
@@ -3525,7 +3555,8 @@
       notes: s.notes || "",
       sourceActivity: s.sourceActivity || null,
       startTime: normalizeStartTime(s.startTime) || "",
-      followsId: s.kind !== "race" && s.followsId ? s.followsId : ""
+      followsId: s.kind !== "race" && s.followsId ? s.followsId : "",
+      stackOnActuals: s.kind !== "race" && s.stackOnActuals === true
     };
     if (s.kind === "race") {
       return {
@@ -3839,7 +3870,7 @@
         style: { padding: "6px 10px", fontSize: 12 }
       },
       "Clear (not specified)"
-    ) : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Not specified \u2014 exported to calendars as an all-day event")))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
+    ) : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Not specified \u2014 exported to calendars as an all-day event")))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind !== "race" && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: !!form.stackOnActuals, onChange: (e) => setForm((f) => ({ ...f, stackOnActuals: e.target.checked })) }), "Count it before it's synced, on top of the day's other workouts"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4, marginLeft: 24, lineHeight: 1.5 } }, "Once any workout has synced for a day, the dashboard normally counts only what's synced, so a later session that day isn't in the day's burn or targets until it's uploaded. With this on, until an activity is matched to this session its estimate is added on top. Applies to today and later only: on a past day a session that was never matched just didn't happen.")), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -4141,6 +4172,7 @@
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.after && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, "\u21B3 "), planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[planned.activityType] || "\u{1F3AF}"),
             isPreloadWorthy(planned) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
+            planned.stackOnActuals && /* @__PURE__ */ React.createElement("span", { title: "Counted on the dashboard before it syncs, on top of the day's other workouts", style: { display: "flex" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 9, color: ink })),
             isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink })
           );
         }
@@ -5060,8 +5092,15 @@
         return /* @__PURE__ */ React.createElement("tr", { key: r.date }, /* @__PURE__ */ React.createElement("td", null, r.label), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 5 } }, /* @__PURE__ */ React.createElement(
           "span",
           {
-            title: r.trainingMissing ? "No training data synced for this day" : r.source === "strava" ? "Training data from Strava" : r.source === "intervals" ? "Training data from intervals.icu (fallback)" : r.source === "planned" ? "Estimated from your training schedule \u2014 replaced automatically once synced" : "No training expected",
-            style: { width: 7, height: 7, borderRadius: "50%", background: r.trainingMissing ? coral : r.source === "planned" ? cyan : r.source ? mint : line, display: "inline-block" }
+            title: r.trainingMissing ? "No training data synced for this day" : r.stackedKcal > 0 ? `Training data from ${r.source === "intervals" ? "intervals.icu" : "Strava"}, plus ${r.stackedSessions.map((x) => `${x.activityType} ${x.durationMin}m`).join(", ")} still planned (~${fmt(r.stackedKcal)} kcal) \u2014 replaced automatically once synced` : r.source === "strava" ? "Training data from Strava" : r.source === "intervals" ? "Training data from intervals.icu (fallback)" : r.source === "planned" ? "Estimated from your training schedule \u2014 replaced automatically once synced" : "No training expected",
+            style: {
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              background: r.trainingMissing ? coral : r.source === "planned" ? cyan : r.source ? mint : line,
+              display: "inline-block",
+              ...r.stackedKcal > 0 ? { boxShadow: `0 0 0 2px ${cyan}` } : null
+            }
           }
         ), /* @__PURE__ */ React.createElement(
           "span",
@@ -5195,6 +5234,7 @@
       ["BMR", s.bmr, true],
       [s.rt ? "NEAT (personal)" : "NEAT", s.neat, false],
       ["Training", s.exercise, false],
+      ["Planned, not synced yet", s.stacked, false],
       [s.rt ? "EPOC (personal)" : "EPOC", s.epoc, false],
       ["Fatigue buffer", s.fatigue, false]
     ];

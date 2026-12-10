@@ -276,7 +276,20 @@ date's value directly as if it were flat.
 ### Training-data source priority, per day
 Strava (actual) → intervals.icu (actual, fallback) → scheduled/planned session (estimate,
 only if neither actual source has anything) → confirmed rest day (a real zero, not a gap).
+Exception: planned sessions flagged `stackOnActuals` (below) are added on top of synced ones until matched.
 A day is only flagged "missing" if genuinely none of these apply.
+
+### Planned sessions stacked on synced ones (`stackOnActuals`)
+A non-race schedule entry may carry `stackOnActuals: true` (editor checkbox "Count it before it's synced, on top of
+the day's other workouts", off by default; kept by designer copies/splits and `expandRepeatingToSingles`). On a day
+whose training source is Strava/intervals.icu, today or later, `dailyRows` pairs the day's planned items with its
+synced activities using the calendar's own `matchDayActivities` (same manual match overrides, activities from
+`getActivityLibrary`), and every flagged session left unmatched adds its estimate (`plannedSessionCost`, so personal
+Race Training rates where accurate) plus EPOC, duration and intensity to the day. Past days never stack (an unmatched
+session there just didn't happen); once the activity syncs or is matched by hand, the real one replaces the estimate.
+Rows carry `stackedKcal` / `stackedSessions`; the Target stack-up tooltip shows it as "Planned, not synced yet"
+(`targetStack.stacked`, with `exercise` = synced only), the dashboard's training-source dot gets a cyan ring and says
+what's still planned, the Race Training fueling table includes those sessions, and calendar chips show a small +.
 
 ### Weight auto-populates from history
 `weightLog` is keyed by date. On every app load, `profile.weightKg` is overwritten with the

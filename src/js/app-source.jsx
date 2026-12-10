@@ -565,6 +565,7 @@ function singleFromOccurrence(o, date, durationMin) {
     // link id as its original, and keeps following what the original followed.
     e.linkId = sessionLinkId(o.entry);
     if (o.entry.followsId) e.followsId = o.entry.followsId;
+    if (o.entry.stackOnActuals === true) e.stackOnActuals = true;
   }
   return e;
 }
@@ -661,6 +662,7 @@ function expandRepeatingToSingles(entry) {
       durationMin: entry.durationMin, date: k, notes: entry.notes || "" };
     if (entry.startTime) e.startTime = entry.startTime;
     if (entry.followsId) e.followsId = entry.followsId;
+    if (entry.stackOnActuals === true) e.stackOnActuals = true;
     if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
     out.push(e);
   }
@@ -2076,6 +2078,12 @@ function App() {
     const stravaSyncedSet = new Set(stravaData.syncedDates);
     const todayKey = toLocalISODate(new Date());
     const sortedWeightKeys = Object.keys(weightLog).sort();
+    // Synced activities in the Schedule calendar's shape, so a day's planned
+    // sessions can be paired with them exactly as the calendar pairs them
+    // (same matcher, same manual corrections) — used to find the
+    // stackOnActuals sessions that haven't happened yet.
+    const libraryByDate = {};
+    for (const a of getActivityLibrary(stravaData, intervalsData)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
     const days = [];
     // Race Training Mode is a layer on top. `rt` is null with the mode off;
     // `rtActive` (personal NEAT/EPOC, floor, carb periodization) stays false
@@ -2169,6 +2177,32 @@ function App() {
         ifWeightedSum += raceIF * (raceToday.durationMin * 60);
       } else if (stravaSynced) {
         source = "strava"; // confirmed rest day — zero is a real answer, not a gap
+      }
+      // Planned sessions marked stackOnActuals (per entry, off by default): on
+      // a day that already has synced workouts, one the calendar's matcher
+      // hasn't paired with an activity yet still counts — its estimate is
+      // added on top of what's synced, e.g. tonight's run after this
+      // morning's ride. Today and later only: on a past day an unmatched
+      // session simply didn't happen. Once it syncs (or is matched by hand),
+      // the real activity replaces it.
+      let stackedKcal = 0;
+      const stackedSessions = [];
+      if ((source === "strava" || source === "intervals") && key >= todayKey && scheduledSessions.some((s) => s.stackOnActuals)) {
+        const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...scheduledSessions] : scheduledSessions;
+        const { pairs } = matchDayActivities(plannedItems, libraryByDate[key] || [], (matchOverrides || {})[key]);
+        for (const { planned: s, actual } of pairs) {
+          if (actual || s.isRace || !s.stackOnActuals) continue;
+          const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
+          const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
+          const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
+          plannedKcalById.set(s.id, cost);
+          exerciseKcal += cost.kcal;
+          epocKcal += cost.kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+          durationSec += s.durationMin * 60;
+          ifWeightedSum += effIF * (s.durationMin * 60);
+          stackedKcal += cost.kcal;
+          stackedSessions.push(s);
+        }
       }
       const durationMin = durationSec / 60;
       const avgIF = durationSec > 0 ? ifWeightedSum / durationSec : 0.5;
@@ -2454,6 +2488,7 @@ function App() {
         weightMissing: weightMissing && !isFutureOrToday,
         durationMin, fuelTier, carbTargetG: carbTargetGDisplay, proteinTargetG, fatTargetG: fatTargetGDisplay, isFutureOrToday,
         scheduledSessions, preloading, preloadSession, borrowedKcal, repaidKcal,
+        stackedKcal, stackedSessions, // planned-but-not-yet-synced sessions counted on top of synced ones
         // Every term that sums to this day's Target, in the order the model
         // applies them — the Target vs. intake tooltip renders it as a
         // stack-up. The floor terms are whatever the Race Training under-fueling
@@ -2462,7 +2497,8 @@ function App() {
         targetStack: {
           bmr: dayBmr,
           neat: baseline - dayBmr,
-          exercise: exerciseKcal,
+          exercise: exerciseKcal - stackedKcal,
+          stacked: stackedKcal,
           epoc: epocKcal,
           fatigue: fatigueBuffer,
           demand,
@@ -2491,8 +2527,8 @@ function App() {
         // Fueling minimums by effort shape — guidance only, shown whenever
         // the mode is on (personal or standard session costs alike).
         ...(rt ? {
-          rtFueling: source === "planned"
-            ? rtSessionFueling(scheduledSessions, (l) => plannedKcalById.get(l.id)
+          rtFueling: (source === "planned" || stackedSessions.length)
+            ? rtSessionFueling(source === "planned" ? scheduledSessions : stackedSessions, (l) => plannedKcalById.get(l.id)
                 || plannedSessionCost(l, l.durationMin, weightForDay, matchedKcalRates, rt), weightForDay, rtGut)
             : [],
           rtPlannedPersonal: [...plannedKcalById.values()].filter((v) => v.personalized).length,
@@ -2502,7 +2538,7 @@ function App() {
       });
     }
     return days;
-  }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides]);
+  }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides, matchOverrides]);
 
   useEffect(() => {
     if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
@@ -4717,6 +4753,7 @@ function emptyScheduleForm() {
     date: toLocalISODate(new Date()),
     startTime: "", // "" = not specified
     followsId: "", // "" = own start time; else the link id of the session this one starts right after
+    stackOnActuals: false, // count its estimate on top of the day's synced workouts until it's matched (see dailyRows)
     raceDate: toLocalISODate(new Date()),
     taperEnabled: true,
     taperDays: String(DEFAULT_TAPER_DAYS),
@@ -4751,6 +4788,7 @@ function scheduleEntryFromForm(form) {
     startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime),
   };
   if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
+  if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
   if (form.kind === "race") {
     return { kind: "race", ...base, raceDate: form.raceDate,
       taperDays: form.taperEnabled ? Math.max(1, parseInt(form.taperDays) || DEFAULT_TAPER_DAYS) : 0,
@@ -4764,7 +4802,8 @@ function scheduleEntryFromForm(form) {
 function scheduleFormFromEntry(s) {
   const common = { ...emptyScheduleForm(), activityType: normalizeActivityType(s.activityType), zone: s.zone, durationMin: String(s.durationMin),
     notes: s.notes || "", sourceActivity: s.sourceActivity || null, startTime: normalizeStartTime(s.startTime) || "",
-    followsId: s.kind !== "race" && s.followsId ? s.followsId : "" };
+    followsId: s.kind !== "race" && s.followsId ? s.followsId : "",
+    stackOnActuals: s.kind !== "race" && s.stackOnActuals === true };
   if (s.kind === "race") {
     return { ...common, kind: "race", raceDate: s.raceDate,
       taperEnabled: (s.taperDays ?? DEFAULT_TAPER_DAYS) > 0, taperDays: String(s.taperDays || DEFAULT_TAPER_DAYS),
@@ -5151,6 +5190,21 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
           </Field>
         </div>
 
+        {form.kind !== "race" && (
+          <div style={{ marginTop: 14 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+              <input type="checkbox" checked={!!form.stackOnActuals} onChange={(e) => setForm((f) => ({ ...f, stackOnActuals: e.target.checked }))} />
+              Count it before it's synced, on top of the day's other workouts
+            </label>
+            <div style={{ fontSize: 11, color: dim, marginTop: 4, marginLeft: 24, lineHeight: 1.5 }}>
+              Once any workout has synced for a day, the dashboard normally counts only what's synced, so a later session that day
+              isn't in the day's burn or targets until it's uploaded. With this on, until an activity is matched to this session
+              its estimate is added on top. Applies to today and later only: on a past day a session that was never matched just
+              didn't happen.
+            </div>
+          </div>
+        )}
+
         {form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && (
           <div style={{ marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
             Skipped days:
@@ -5437,6 +5491,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   <span className="cal-chip-text">{planned.after && <span className="cal-chip-time">↳ </span>}{planned.startTime && <span className="cal-chip-time">{planned.startTime} </span>}{planned.activityType} Z{planned.zone} · {planned.durationMin}m</span>
                   <span className="cal-chip-emoji">{ACTIVITY_EMOJI[planned.activityType] || "🎯"}</span>
                   {isPreloadWorthy(planned) && <Icon path={ICONS.flame} size={9} color={ink} />}
+                  {planned.stackOnActuals && <span title="Counted on the dashboard before it syncs, on top of the day's other workouts" style={{ display: "flex" }}><Icon path={ICONS.plus} size={9} color={ink} /></span>}
                   {isGroup && <Icon path={ICONS.link} size={8} color={ink} />}
                 </div>
               );
@@ -6743,12 +6798,14 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
                   <span style={{ display: "inline-flex", gap: 5 }}>
                     <span title={
                         r.trainingMissing ? "No training data synced for this day"
+                        : r.stackedKcal > 0 ? `Training data from ${r.source === "intervals" ? "intervals.icu" : "Strava"}, plus ${r.stackedSessions.map((x) => `${x.activityType} ${x.durationMin}m`).join(", ")} still planned (~${fmt(r.stackedKcal)} kcal) — replaced automatically once synced`
                         : r.source === "strava" ? "Training data from Strava"
                         : r.source === "intervals" ? "Training data from intervals.icu (fallback)"
                         : r.source === "planned" ? "Estimated from your training schedule — replaced automatically once synced"
                         : "No training expected"
                       }
-                      style={{ width: 7, height: 7, borderRadius: "50%", background: r.trainingMissing ? coral : r.source === "planned" ? cyan : (r.source ? mint : line), display: "inline-block" }} />
+                      style={{ width: 7, height: 7, borderRadius: "50%", background: r.trainingMissing ? coral : r.source === "planned" ? cyan : (r.source ? mint : line), display: "inline-block",
+                        ...(r.stackedKcal > 0 ? { boxShadow: `0 0 0 2px ${cyan}` } : null) }} />
                     <span title={r.nutritionMissing ? "No nutrition logged for this day" : r.nutritionSource === "macrosfirst" ? "Nutrition from MacrosFirst" : "Nutrition entered manually"}
                       style={{ width: 7, height: 7, borderRadius: "50%", background: r.nutritionMissing ? coral : (r.intake !== null ? (r.nutritionSource === "macrosfirst" ? amber : mint) : line), display: "inline-block" }} />
                     <span title={r.weightMissing ? "No weight logged for this day (using Setup default)" : "Weight logged"}
@@ -7207,6 +7264,7 @@ function TargetStackTooltip(props) {
     ["BMR", s.bmr, true],
     [s.rt ? "NEAT (personal)" : "NEAT", s.neat, false],
     ["Training", s.exercise, false],
+    ["Planned, not synced yet", s.stacked, false],
     [s.rt ? "EPOC (personal)" : "EPOC", s.epoc, false],
     ["Fatigue buffer", s.fatigue, false],
   ];

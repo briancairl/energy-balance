@@ -226,7 +226,10 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
   4-week grid from this Sunday) and **Week** (one Sunday–Saturday week as a column of day rows, all as tall as
   the week's busiest day; sessions stack vertically with the matched actual beside each, like the grid; the list
   scrolls with the page; ‹ "Week of …" › navigation and a Today button; `weekOffset` is relative to this week).
-  Both share the same day/chip rendering.
+  Both share the same day/chip rendering. With "Show expected/actual calories burned" on, Week view also puts
+  each session's calories on its chip: `~N kcal` on a planned chip (the same `plannedSessionCost` the day's
+  expected total sums, held per day in `costByPlanned`; `*` = personal Race Training rate) and `N kcal` on an
+  actual chip. Month cells are too narrow, so they keep only the day total.
   The calendar is the editor. Hovering a day shows **+** (add a session or race there, in a
   pop-up `ScheduleEntryEditor`); hovering a planned chip shows a trash icon (confirm dialog); clicking a chip
   opens it for editing (the pop-up also has Delete, which is how phones delete — the chip trash is hidden
@@ -257,6 +260,10 @@ per-browser preference in `localStorage` (`panels:setup`, `panels:log`), not the
 - Week start: `profile.weekStart` (0 = Sunday, default; 1 = Monday), toggled in the Schedule calendar header
   and the Designer header (`WeekStartToggle`). `weekStartKey(key, ws)` / `weekdayOrder(ws)`; drives the month
   grid, Week view, designer weeks and the weekday button order. Changing it clears the designer selection.
+- Chart tooltips go through `floatingTooltip(<X />)` (`FloatingTooltip`): rendered in a portal on
+  `document.body`, fixed-positioned beside the hovered point and kept inside the viewport, so the charts'
+  horizontal scroll boxes (`overflowY: hidden`) and cards never clip them (the Target stack-up is taller
+  than its chart). Wrap any new `<Tooltip content>` the same way.
 - Pop-outs (`Modal`) are capped at the viewport height: title and sub-tabs (`toolbar` prop) stay fixed and
   only the body scrolls (table headers are sticky inside it).
   Deleting one occurrence of a recurring session ("Skip this day only") adds the date to the entry's

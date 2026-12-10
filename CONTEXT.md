@@ -429,6 +429,11 @@ activities by id after each re-fit (never replacing them).
 **In `dailyRows`:**
 - Planned sessions (and race-day estimates) use the personal kcal/h of their type + zone when that cell is
   `ready` (`rtPlannedSessionKcal`); otherwise the standard `estimatePlannedKcal`. A `sourceActivity` still wins.
+  `plannedSessionCost(session, min, kg, matchedRates, rt)` is the one entry point for this, used by `dailyRows`,
+  the fueling table and the Schedule calendar's daily "expected" kcal (ScheduleTab / the Designer's embedded week
+  get `rtCal`; the day tooltip says how many sessions used personal rates). With the mode on, the session editor's
+  zone picker shows kcal/h per zone for the chosen sport as planned sessions are costed (`zoneBurnRates`; bold =
+  personal, `*` = standard) and the session's estimate.
 - While `rtActive` (= `status.active`): Strava kcal respects `activity-kcal-overrides`; demand =
   `neat·BMR + k·sessionKcal` (the EPOC column shows `(k−1)·sessionKcal`, fatigue buffer 0, both inside the
   fit); the **training-day floor** — on any day with session kcal, `carbDrivenTarget = max(…, demand)`, except
@@ -452,6 +457,9 @@ activities by id after each re-fit (never replacing them).
   learning, `RtReadiness` (requirements checklist + progress, which cost cells are in use); while active,
   7-day intake vs personal demand (warn below −300 kcal/d), forward Kalman weight trend (`rtWeightTrend`,
   warn when falling faster than 0.3%/wk), remaining kcal/carbs/protein today; both: the fueling table.
+- `RtBurnRateTable` (type × zone kcal/h; not-ready cells show the learned value with `*`) appears in Setup → Goal
+  and behind a "Show your burn rates" toggle on the Dashboard panel (`RtBurnRatesToggle`, open state in
+  `localStorage` `rt-burn-rates-open`).
 - Setup → Goal → `RaceTrainingSettings`: toggle, status, readiness, NEAT/EPOC/maintenance ± SD, the
   type × zone kcal/h table (bold = in use, `*` = learning, hover for the reason), max HR per sport and its
   source, recent re-fits, notes, max HR override, gut ceiling, light-day threshold. Model tuning's

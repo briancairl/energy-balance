@@ -1182,6 +1182,26 @@ function rtPlannedSessionKcal(rt, session, durationMin) {
   const c = rtCell(rt, session.activityType, session.zone);
   return c && c.ready ? c.rate * (durationMin / 60) : null;
 }
+// A planned session's kcal as the whole app uses it (Dashboard model,
+// Schedule calendar, fueling): the personal rate for its type + zone when
+// Race Training Mode is on and that cell is accurate, else the standard
+// estimate. `rt` = rtModel(...) or null. Returns { kcal, personalized }.
+function plannedSessionCost(session, durationMin, weightKg, matchedRates, rt) {
+  const personal = rt ? rtPlannedSessionKcal(rt, session, durationMin) : null;
+  return personal !== null
+    ? { kcal: personal, personalized: true }
+    : { kcal: estimatePlannedKcal(session, durationMin, weightKg, matchedRates), personalized: false };
+}
+// kcal/h per zone (1..5) for one activity type, as plannedSessionCost would
+// cost an hour of it: [{ zone, rate, personalized, cell }].
+function zoneBurnRates(activityType, weightKg, matchedRates, rt) {
+  return ZONES.map((z) => {
+    const s = { activityType, zone: z.n };
+    const c = rtCell(rt, activityType, z.n);
+    const { kcal, personalized } = plannedSessionCost(s, 60, weightKg, matchedRates, rt);
+    return { zone: z.n, rate: kcal, personalized, cell: c };
+  });
+}
 // Why a goal switch can look like it does nothing: on a training day goal
 // adjustment + trend correction that nets below zero is swallowed by the
 // training-day floor (Target = personalized demand), so maintain/build/lose
@@ -2128,9 +2148,9 @@ function App() {
           const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF; // tapered sessions carry a reduced effective intensity
           // Personal kcal/h for this type + HR zone once that cell is accurate;
           // the standard estimate (matched rates / MET table) until then.
-          const rtKcal = rt ? rtPlannedSessionKcal(rt, s, s.durationMin) : null;
-          const kcal = rtKcal ?? estimatePlannedKcal(s, s.durationMin, weightForDay, matchedKcalRates); // s.durationMin is already taper-adjusted
-          plannedKcalById.set(s.id, { kcal, personalized: rtKcal !== null });
+          const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt); // s.durationMin is already taper-adjusted
+          const kcal = cost.kcal;
+          plannedKcalById.set(s.id, cost);
           exerciseKcal += kcal;
           epocKcal += kcal * epocFactorFor(effIF) * profile.epocSensitivity;
           durationSec += s.durationMin * 60;
@@ -2142,8 +2162,7 @@ function App() {
         // race day, same as any other planned session.
         source = "planned";
         const raceIF = raceToday.sourceActivity ? raceToday.sourceActivity.intensityFactor : ZONES[raceToday.zone - 1].if;
-        const rtRaceKcal = rt ? rtPlannedSessionKcal(rt, raceToday, raceToday.durationMin) : null;
-        const kcal = rtRaceKcal ?? estimatePlannedKcal(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates);
+        const kcal = plannedSessionCost(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates, rt).kcal;
         exerciseKcal += kcal;
         epocKcal += kcal * epocFactorFor(raceIF) * profile.epocSensitivity;
         durationSec += raceToday.durationMin * 60;
@@ -2474,7 +2493,7 @@ function App() {
         ...(rt ? {
           rtFueling: source === "planned"
             ? rtSessionFueling(scheduledSessions, (l) => plannedKcalById.get(l.id)
-                || { kcal: estimatePlannedKcal(l, l.durationMin, weightForDay, matchedKcalRates), personalized: false }, weightForDay, rtGut)
+                || plannedSessionCost(l, l.durationMin, weightForDay, matchedKcalRates, rt), weightForDay, rtGut)
             : [],
           rtPlannedPersonal: [...plannedKcalById.values()].filter((v) => v.personalized).length,
           rtPlannedTotal: plannedKcalById.size,
@@ -2736,7 +2755,7 @@ function App() {
             onDelete={deleteScheduleEntry} stravaData={stravaData} intervalsData={intervalsData}
             matchOverrides={matchOverrides}
             onSetMatchOverride={setScheduleMatchOverride} profile={profile} setProfile={setProfile}
-            weightLog={weightLog} matchedKcalRates={matchedKcalRates} />
+            weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} />
         )}
         {tab === "designer" && (
           <TrainingDesignerTab schedule={schedule} onReplaceSchedule={saveSchedule}
@@ -2744,7 +2763,7 @@ function App() {
             onDelete={deleteScheduleEntry} stravaData={stravaData} intervalsData={intervalsData}
             matchOverrides={matchOverrides}
             onSetMatchOverride={setScheduleMatchOverride} profile={profile} setProfile={setProfile}
-            weightLog={weightLog} matchedKcalRates={matchedKcalRates} />
+            weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal} />
         )}
         {tab === null && (
           <div style={{ fontSize: 12.5, color: dim, padding: "40px 0", textAlign: "center" }}>Loading…</div>
@@ -3932,6 +3951,54 @@ function RtGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
   );
 }
 
+// Personal burn rates: kcal/h per activity type (rows) and HR zone
+// (columns), bold where accurate enough to be in use, * where the standard
+// estimate is still used (hover a cell for why, and its HR). Setup -> Goal
+// and the Dashboard's Race Training panel.
+function RtBurnRateTable({ cal, showFootnote = true }) {
+  const sc = cal.sessionCost || {};
+  const cellStyle = { padding: "3px 8px", textAlign: "right", fontFamily: mono, whiteSpace: "nowrap" };
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table style={{ fontSize: 11.5, borderCollapse: "collapse" }}>
+        <thead>
+          <tr style={{ color: dim }}>
+            <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>kcal/h</th>
+            {ZONES.map((z) => <th key={z.n} style={{ ...cellStyle, fontFamily: "inherit" }} title={`${z.label} · ${z.hrPct}`}>Z{z.n}</th>)}
+            <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>Max HR</th>
+            <th style={{ ...cellStyle, fontFamily: "inherit" }}>Sessions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {ACTIVITY_TYPES.map((t) => sc[t] && (
+            <tr key={t}>
+              <td style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>{t}</td>
+              {[1, 2, 3, 4, 5].map((z) => {
+                const c = sc[t].zones[z] || {};
+                return (
+                  <td key={z} style={{ ...cellStyle, color: c.ready ? paper : dim, fontWeight: c.ready ? 600 : 400, opacity: c.ready ? 1 : 0.6 }}
+                    title={`${t} Z${z} (~${c.refHrBpm} bpm avg): ${fmt(c.kcalPerHour)} kcal/h — ${c.ready ? `in use, ${c.reason}` : `standard estimate in use (${c.reason})`}; ${c.n} session${c.n === 1 ? "" : "s"} in this zone`}>
+                    {fmt(c.kcalPerHour)}{c.ready ? "" : "*"}
+                  </td>
+                );
+              })}
+              <td style={{ ...cellStyle, textAlign: "left", color: dim }} title={sc[t].maxHr ? sc[t].maxHr.source : ""}>{sc[t].maxHr ? `${sc[t].maxHr.bpm} bpm` : "—"}</td>
+              <td style={{ ...cellStyle, color: dim }}>{sc[t].n}{sc[t].nWithHr < sc[t].n ? ` (${sc[t].nWithHr} HR)` : ""}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {showFootnote && (
+        <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+          Bold = accurate enough and in use for planned sessions (Dashboard, Schedule, projection); * = what's been learned so far,
+          not accurate enough yet, so planned sessions there still use the standard estimate (hover for why). Zones are % of each sport's max HR (Z1 &lt;60, Z2 60–70, Z3 70–80, Z4 80–90,
+          Z5 90+), from each session's average HR. Recent sessions count more (half-life {cal.thresholds ? cal.thresholds.costHalfLifeDays : 120} days).
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Setup -> Goal: the Race Training Mode toggle, how far the personal models
 // are from being used, what they currently say (session cost per activity
 // type and HR zone, NEAT, EPOC, and how they've moved), and its settings.
@@ -3989,43 +4056,7 @@ function RaceTrainingSettings({ profile, setProfile, rtCal, rtCalibrating, rtCal
                   <div>Maintenance over the last {cal.energyBalanceWindow ? `${cal.energyBalanceWindow.start} → ${cal.energyBalanceWindow.end}` : "window"}: <b style={{ color: paper }}>{fmt(eb.meanDailyExpenditure)} ± {fmt(eb.meanDailyExpenditureSd)}</b> kcal/day</div>
                 </div>
               )}
-              {sc && (
-                <div style={{ overflowX: "auto", marginTop: 10 }}>
-                  <table style={{ fontSize: 11.5, borderCollapse: "collapse" }}>
-                    <thead>
-                      <tr style={{ color: dim }}>
-                        <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>kcal/h</th>
-                        {ZONES.map((z) => <th key={z.n} style={{ ...cellStyle, fontFamily: "inherit" }} title={z.hrPct}>Z{z.n}</th>)}
-                        <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>Max HR</th>
-                        <th style={{ ...cellStyle, fontFamily: "inherit" }}>Sessions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {ACTIVITY_TYPES.map((t) => sc[t] && (
-                        <tr key={t}>
-                          <td style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>{t}</td>
-                          {[1, 2, 3, 4, 5].map((z) => {
-                            const c = sc[t].zones[z] || {};
-                            return (
-                              <td key={z} style={{ ...cellStyle, color: c.ready ? paper : dim, fontWeight: c.ready ? 600 : 400, opacity: c.ready ? 1 : 0.6 }}
-                                title={`${t} Z${z} (~${c.refHrBpm} bpm avg): ${fmt(c.kcalPerHour)} kcal/h — ${c.ready ? `in use, ${c.reason}` : `standard estimate in use (${c.reason})`}; ${c.n} session${c.n === 1 ? "" : "s"} in this zone`}>
-                                {fmt(c.kcalPerHour)}{c.ready ? "" : "*"}
-                              </td>
-                            );
-                          })}
-                          <td style={{ ...cellStyle, textAlign: "left", color: dim }} title={sc[t].maxHr ? sc[t].maxHr.source : ""}>{sc[t].maxHr ? `${sc[t].maxHr.bpm} bpm` : "—"}</td>
-                          <td style={{ ...cellStyle, color: dim }}>{sc[t].n}{sc[t].nWithHr < sc[t].n ? ` (${sc[t].nWithHr} HR)` : ""}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
-                    Bold = accurate enough and in use for planned sessions; * = still learning (the standard estimate is used; hover for why).
-                    Zones are % of each sport's max HR (Z1 &lt;60, Z2 60–70, Z3 70–80, Z4 80–90, Z5 90+), from each session's average HR.
-                    Recent sessions count more (half-life {cal.thresholds ? cal.thresholds.costHalfLifeDays : 120} days).
-                  </div>
-                </div>
-              )}
+              {sc && <div style={{ marginTop: 10 }}><RtBurnRateTable cal={cal} /></div>}
               {history.length > 1 && (
                 <div style={{ marginTop: 10 }}>
                   <div style={{ fontSize: 11.5, color: dim, marginBottom: 2 }}>Recent re-fits</div>
@@ -4859,8 +4890,11 @@ function brickCandidates(schedule, form, selfId) {
 // into single sessions). Editing an existing recurring entry still works here.
 function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onCancel, onDelete,
   allowedKinds = ["single", "race"], requireEndDate = false, saveLabel = null, weekStart = 0,
-  schedule = [], editingId = null }) {
+  schedule = [], editingId = null, rt = null, weightKg = null, matchedRates = null }) {
   const [form, setForm] = useState(initialForm);
+  // Race Training Mode on: kcal/h per zone for the chosen sport (personal
+  // where accurate, standard otherwise), shown in the zone picker.
+  const zoneRates = rt ? zoneBurnRates(normalizeActivityType(form.activityType), weightKg, matchedRates, rt) : null;
   const [error, setError] = useState(null);
   function applySourceActivity(key) {
     const src = activityLibrary.find((a) => a.key === key);
@@ -4964,10 +4998,31 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
                   ? { flex: 1, padding: "9px 6px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: cyan, color: ink }
                   : { flex: 1, padding: "9px 6px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }}>
                 Z{z.n}
+                {zoneRates && zoneRates[z.n - 1].rate > 0 && (
+                  <span style={{ display: "block", fontFamily: mono, fontSize: 10, fontWeight: zoneRates[z.n - 1].personalized ? 700 : 400, opacity: zoneRates[z.n - 1].personalized ? 1 : 0.7 }}>
+                    {fmt(zoneRates[z.n - 1].rate)}{zoneRates[z.n - 1].personalized ? "" : "*"}
+                  </span>
+                )}
               </button>
             ))}
           </div>
           <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>{ZONES[form.zone - 1].label} · {ZONES[form.zone - 1].hrPct}</div>
+          {zoneRates && (() => {
+            const zr = zoneRates[(parseInt(form.zone, 10) || 2) - 1];
+            const mins = parseFloat(form.durationMin);
+            const src = form.sourceActivity;
+            return (
+              <div style={{ fontSize: 11, color: dim, marginTop: 2 }}>
+                {src
+                  ? <>Costed from the picked activity ({fmt(src.kcal / src.durationMin * 60)} kcal/h).</>
+                  : <>
+                      kcal/h per zone for {normalizeActivityType(form.activityType)} as planned sessions are costed (bold = your personal rate, * = standard estimate
+                      {zr.cell && !zr.personalized ? `; your Z${zr.zone} rate is still learning: ${zr.cell.reason}` : ""}).
+                      {mins > 0 && zr.rate > 0 && <> This session: <b style={{ color: paper }}>~{fmt(zr.rate * mins / 60)} kcal</b>.</>}
+                    </>}
+              </div>
+            );
+          })()}
         </Field>
 
         {form.kind === "race" ? (
@@ -5125,7 +5180,7 @@ function ScheduleEntryEditor({ initialForm, isEdit, activityLibrary, onSave, onC
 
 function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
   matchOverrides, onSetMatchOverride,
-  profile, setProfile, weightLog, matchedKcalRates,
+  profile, setProfile, weightLog, matchedKcalRates, rtCal = null,
   // Training designer embedding: show just this one week (the first day of a week, per profile.weekStart) in
   // Week view, without the view switcher / week navigation / list button,
   // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
@@ -5152,6 +5207,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
   // new toggles already enabled — nothing changes until someone opts out.
   const showActual = profile.scheduleShowActual !== false;
   const showCalories = profile.scheduleShowCalories !== false;
+  const rt = rtModel(profile, rtCal); // null unless Race Training Mode is on
 
   const activityLibrary = useMemo(
     () => getActivityLibrary(stravaData, intervalsData),
@@ -5219,12 +5275,16 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
     // just the ones the heuristic paired up, so a manually-corrected or
     // unmatched activity still counts.
     const weightForDay = weightLog[key] ?? (parseFloat(profile.weightKg) || null);
-    const expectedKcal = plannedItems.reduce((sum, p) => sum + estimatePlannedKcal(p, p.durationMin, weightForDay, matchedKcalRates), 0);
+    // Race Training Mode on: each session's personal rate for its type + zone
+    // once that rate is accurate (same as the Dashboard), else the standard estimate.
+    const costs = plannedItems.map((p) => plannedSessionCost(p, p.durationMin, weightForDay, matchedKcalRates, rt));
+    const expectedKcal = costs.reduce((sum, c) => sum + c.kcal, 0);
+    const expectedPersonal = costs.filter((c) => c.personalized).length;
     const actualKcal = dayActuals.reduce((sum, a) => sum + a.kcal, 0);
 
     calendarDays.push({
       key, date: d, sessions, taper, race: raceToday, carbLoad, pairs, extras, dayActuals,
-      expectedKcal, actualKcal,
+      expectedKcal, actualKcal, expectedPersonal, expectedCount: costs.length,
     });
   }
   const todayKey = toLocalISODate(new Date());
@@ -5293,6 +5353,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
           {showCalories && (
             <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <span style={{ color: cyan }}>expected</span> / <span style={{ color: amber }}>actual</span> kcal burned
+              {rt && <> · expected uses your personal burn rates where they're accurate</>}
             </span>
           )}
         </div>
@@ -5461,7 +5522,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
                   </span>
                 </div>
                 {showCalories && (day.expectedKcal > 0 || day.actualKcal > 0) && (
-                  <div title={`Expected ${Math.round(day.expectedKcal)} kcal · Actual ${Math.round(day.actualKcal)} kcal burned`}
+                  <div title={`Expected ${Math.round(day.expectedKcal)} kcal${rt && day.expectedCount ? ` (your personal burn rates for ${day.expectedPersonal} of ${day.expectedCount} session${day.expectedCount === 1 ? "" : "s"})` : ""} · Actual ${Math.round(day.actualKcal)} kcal burned`}
                     style={{
                       borderBottom: `1px solid ${line}`, paddingBottom: 4, marginBottom: 1, fontSize: isWeekView ? 11 : 10,
                       display: "flex", justifyContent: isWeekView ? "flex-start" : "space-between", gap: isWeekView ? 6 : 4,
@@ -5639,6 +5700,7 @@ function ScheduleTab({ schedule, onAdd, onUpdate, onDelete, stravaData, interval
         <Modal title={editor.id ? "Edit schedule entry" : "Add to schedule"} onClose={() => setEditor(null)}
           icon={editor.form.kind === "race" ? ICONS.trophy : ICONS.calendar} maxWidth={720}>
           <ScheduleEntryEditor initialForm={editor.form} isEdit={!!editor.id} activityLibrary={activityLibrary} weekStart={ws}
+            rt={rt} weightKg={parseFloat(profile.weightKg) || null} matchedRates={matchedKcalRates}
             schedule={schedule} editingId={editor.id}
             onSave={saveEditor} onCancel={() => setEditor(null)}
             onDelete={editor.id ? () => { setConfirmDelete({ planned: { id: editor.id }, dateKey: editor.dateKey }); setEditor(null); } : null} />
@@ -5800,7 +5862,7 @@ function WeekStartToggle({ weekStart, setProfile }) {
 }
 
 function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onDelete, stravaData, intervalsData,
-  matchOverrides, onSetMatchOverride, profile, setProfile, weightLog, matchedKcalRates }) {
+  matchOverrides, onSetMatchOverride, profile, setProfile, weightLog, matchedKcalRates, rtCal = null }) {
   const todayKey = toLocalISODate(new Date());
   const ws = getWeekStart(profile);
   const thisWeek = weekStartKey(todayKey, ws);
@@ -6349,7 +6411,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
           <ScheduleTab schedule={schedule} onAdd={onAdd} onUpdate={onUpdate} onDelete={onDelete}
             stravaData={stravaData} intervalsData={intervalsData} matchOverrides={matchOverrides}
             onSetMatchOverride={onSetMatchOverride} profile={profile} setProfile={setProfile}
-            weightLog={weightLog} matchedKcalRates={matchedKcalRates}
+            weightLog={weightLog} matchedKcalRates={matchedKcalRates} rtCal={rtCal}
             embedWeekStart={selFrom} highlightKeys={isActual ? null : selectedKeys} />
         </div>
       )}
@@ -6357,6 +6419,7 @@ function TrainingDesignerTab({ schedule, onReplaceSchedule, onAdd, onUpdate, onD
       {repeatForm && (
         <Modal title="Add repeating sessions" onClose={() => setRepeatForm(null)} icon={ICONS.calendar} maxWidth={720}>
           <ScheduleEntryEditor initialForm={repeatForm} isEdit={false} activityLibrary={activityLibrary} schedule={schedule}
+            rt={rtModel(profile, rtCal)} weightKg={parseFloat(profile.weightKg) || null} matchedRates={matchedKcalRates}
             allowedKinds={["recurring"]} requireEndDate saveLabel="Add sessions" weekStart={ws}
             onSave={saveRepeat} onCancel={() => setRepeatForm(null)} onDelete={null} />
         </Modal>
@@ -6784,6 +6847,23 @@ function RtReadiness({ cal, compact }) {
   );
 }
 
+// Dashboard: the personal burn-rate table behind a show/hide toggle (open
+// state remembered per browser).
+function RtBurnRatesToggle({ cal }) {
+  const [open, setOpen] = useState(() => localStorage.getItem("rt-burn-rates-open") === "1");
+  const toggle = () => setOpen((v) => { localStorage.setItem("rt-burn-rates-open", v ? "0" : "1"); return !v; });
+  const sc = cal.sessionCost || {};
+  const inUse = ACTIVITY_TYPES.reduce((n, t) => n + ((sc[t] && sc[t].readyZones) || []).length, 0);
+  return (
+    <div style={{ marginTop: 14 }}>
+      <button className="btn-ghost" onClick={toggle} style={{ padding: "4px 10px", fontSize: 11.5 }}>
+        {open ? "Hide" : "Show"} your burn rates by sport and heart-rate zone ({inUse} of {ACTIVITY_TYPES.length * 5} in use)
+      </button>
+      {open && <div style={{ marginTop: 8 }}><RtBurnRateTable cal={cal} /></div>}
+    </div>
+  );
+}
+
 // Race Training Mode's dashboard block. Learning: progress toward the
 // personal models (the standard model is in use meanwhile). Active: the
 // under-fueling warnings, "still to eat today". Both: fueling minimums for
@@ -6857,6 +6937,7 @@ function RaceTrainingPanel({ status, units, calibrating, calError, onRecalibrate
           <div style={{ marginTop: 10 }}><RtReadiness cal={cal} compact /></div>
         </>
       )}
+      {cal && <RtBurnRatesToggle cal={cal} />}
       {recover.length > 0 && weightKg && (
         <div style={{ marginTop: 14, fontSize: 12.5, lineHeight: 1.6 }}>
           <b>Recovery</b> after {recover.map((r) => r.rtKeySessions.map((s) => s.notes || s.activityType).join(", ")).join("; ")}:

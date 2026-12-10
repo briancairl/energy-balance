@@ -1,28 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <!-- Fourth Discipline: a lap of four arcs. Three teal arcs = swim, bike, run;
-       the amber arc that closes the lap = fuel, the fourth discipline. The flame in
-       the centre is carried over from the earlier mark. Regenerate the PNG set with
-       the script described in CONTEXT.md if this changes. -->
+  <!-- Fourth Discipline: three upright teal bars (swim, bike, run) and a fourth,
+       amber bar leaning forward (fuel, the fourth discipline). Variant: small.
+       Regenerate the PNG set with `node assets/render_icons.js` (see CONTEXT.md). -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#161D20"/><stop offset="100%" stop-color="#0B0F11"/>
     </linearGradient>
-    <linearGradient id="fuelArc" gradientUnits="userSpaceOnUse" x1="256" y1="90" x2="90" y2="256">
-      <stop offset="0%" stop-color="#F0B458"/><stop offset="100%" stop-color="#E1604D"/>
-    </linearGradient>
-    <linearGradient id="outerFlame" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="fuel" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#F0B458"/><stop offset="55%" stop-color="#E8A33D"/><stop offset="100%" stop-color="#E1604D"/>
-    </linearGradient>
-    <linearGradient id="innerFlame" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#8CE6EC"/><stop offset="100%" stop-color="#4FD1D9"/>
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="112" fill="url(#bg)"/>
   <rect x="0.5" y="0.5" width="511" height="511" rx="112" fill="none" stroke="#2A363B"/>
-  <g transform="translate(256 256) scale(1.0) translate(-256 -256)" fill="none" stroke-width="76" stroke-linecap="round">
-    <path d="M305.1 95.3 A168 168 0 0 1 416.7 206.9" stroke="#4FD1D9"/><!-- swim -->
-    <path d="M416.7 305.1 A168 168 0 0 1 305.1 416.7" stroke="#3AA8B0"/><!-- bike -->
-    <path d="M206.9 416.7 A168 168 0 0 1 95.3 305.1" stroke="#2B8A92"/><!-- run -->
-    <path d="M95.3 206.9 A168 168 0 0 1 206.9 95.3" stroke="url(#fuelArc)"/><!-- fuel -->
+  <g transform="translate(256 256) scale(1.0) translate(-256 -256)">
+    <rect x="52.0" y="91.0" width="84" height="330" rx="33.6" fill="#4FD1D9"/><!-- swim -->
+    <rect x="160.0" y="91.0" width="84" height="330" rx="33.6" fill="#3AA8B0"/><!-- bike -->
+    <rect x="268.0" y="91.0" width="84" height="330" rx="33.6" fill="#2B8A92"/><!-- run -->
+    <rect x="376.0" y="91.0" width="84" height="330" rx="33.6" fill="url(#fuel)" transform="translate(418.0 256) skewX(-14) translate(-418.0 -256)"/><!-- fuel -->
   </g>
 </svg>

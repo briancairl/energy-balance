@@ -285,7 +285,7 @@ def sync_plan_into_store(store, plan, source_tag, weeks_ahead=8):
                 "notes": short_note(s["title"]),
                 "source": source_tag,
             }
-            # Optional plan extras, carried through for IronMan mode's
+            # Optional plan extras, carried through for Race Training Mode's
             # in-session fueling / recovery prompts (ignored otherwise).
             fuel = clean_fuel(s.get("fuel"))
             if fuel:

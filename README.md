@@ -103,6 +103,25 @@ container restarts on boot as long as the Docker daemon is enabled at boot. The
 in-app Update button is turned off on a remote install; update it with
 `deploy.sh` from here.
 
+## Race Training Mode
+
+Setup → Goal → **Race Training Mode** (it replaces the old IronMan mode, and
+turns itself on for anyone who had that enabled). From your logged
+activities, food and weigh-ins it learns:
+
+- what an hour of each sport costs you in each heart-rate zone (Strava or
+  intervals.icu calories and average heart rate; set your max heart rate in
+  the same card, or let it be estimated);
+- how much you burn outside training (NEAT) and after it (EPOC).
+
+It re-fits on its own whenever new data arrives. Planned sessions are then
+costed with your own numbers, a training day's target never drops below
+your personal demand, carbs follow the day's load, and each planned session
+gets fueling minimums for its effort shape (before, during and after;
+bricks count as one effort). Each model is only used once it's accurate:
+until then the app's standard model fills in, and the card shows what's
+still missing. Race Training Mode switches over by itself as soon as it can.
+
 ## Calendar export
 
 Planned sessions and races can go to **Google Calendar** (Setup → Calendar

@@ -333,7 +333,9 @@ function intensityBlend(avgIF) {
 }
 
 // ---------- training schedule: planned sessions + pre-load fueling ----------
-// Zone bands follow the standard 5-zone %HRmax model; MET values are rough,
+// Zone bands follow the standard 5-zone %HRmax model (the same bands Race
+// Training Mode's personal session-cost models use, race_training.py
+// HR_ZONE_UPPER: a session's zone = the band its average HR falls in); MET values are rough,
 // activity-agnostic estimates for structured endurance training (i.e.
 // noticeably harder than the general-population MET bands, since "Zone 1" for
 // a trained athlete is already a jog, not a walk). 1 MET = 1 kcal/kg/hour
@@ -341,11 +343,11 @@ function intensityBlend(avgIF) {
 // This is only ever used before a session happens — once real Strava/intervals
 // data syncs in for that date, the estimate is replaced automatically.
 const ZONES = [
-  { n: 1, label: "Zone 1 · Recovery", hrPct: "<50% HRmax", met: 4, if: 0.55 },
-  { n: 2, label: "Zone 2 · Aerobic", hrPct: "50–63% HRmax", met: 7, if: 0.65 },
-  { n: 3, label: "Zone 3 · Tempo", hrPct: "64–76% HRmax", met: 9, if: 0.75 },
-  { n: 4, label: "Zone 4 · Threshold", hrPct: "77–93% HRmax", met: 11.5, if: 0.85 },
-  { n: 5, label: "Zone 5 · VO2max", hrPct: "93%+ HRmax", met: 14, if: 0.95 },
+  { n: 1, label: "Zone 1 · Recovery", hrPct: "<60% HRmax", met: 4, if: 0.55 },
+  { n: 2, label: "Zone 2 · Aerobic", hrPct: "60–70% HRmax", met: 7, if: 0.65 },
+  { n: 3, label: "Zone 3 · Tempo", hrPct: "70–80% HRmax", met: 9, if: 0.75 },
+  { n: 4, label: "Zone 4 · Threshold", hrPct: "80–90% HRmax", met: 11.5, if: 0.85 },
+  { n: 5, label: "Zone 5 · VO2max", hrPct: "90%+ HRmax", met: 14, if: 0.95 },
 ];
 const ACTIVITY_TYPES = ["Run", "Ride", "Swim", "Strength", "Other"];
 // Sports that were dropped from ACTIVITY_TYPES (rowing) read as "Other", so
@@ -1099,64 +1101,107 @@ function formatWeightGoalMessage(status, units) {
     : `Averaging ${avg} ${u} (7-day) — ${pct}% ${status.direction} your ${target} ${u} target weight.`;
 }
 
-// ---------- IronMan mode (profile.ironmanMode) ----------
-// Everything in this block is only ever consulted when profile.ironmanMode is
-// on AND a fitted `ironman-calibration` store key exists (written by
-// src/python/ironman_calibrate.py — via POST /api/ironman/calibrate or the
-// CLI). With the mode off, dailyRows takes exactly the code paths it always
-// has; none of these helpers is called.
-//
-// The calibration replaces two generic pieces of the demand model with the
-// athlete's own fitted numbers:
-//   - per-session cost: kcal/hour by discipline and zone, fitted from his own
-//     device calories (replaces the MET table for planned sessions);
-//   - an EFFECTIVE NEAT multiplier and activity-kcal scale fitted against his
-//     weight trend: demand = neat × BMR + scale × sessionKcal. The scale
-//     absorbs EPOC and the effective NEAT absorbs the fatigue buffer, so in
-//     IronMan mode those two separate heuristics are not added on top (the
-//     EPOC column shows the scale's share instead).
-const IM_DISC = { Ride: "Ride", Run: "Run", Swim: "Swim", Strength: "Strength" };
+// ---------- Race Training Mode (profile.raceTrainingMode) ----------
+// Replaced IronMan mode. src/python/race_training.py learns, from this
+// athlete's own logged activities, food log and weigh-ins, and the server
+// re-fits it on its own whenever that data changes (store key
+// `race-training-calibration`):
+//   - session cost: kcal per hour for each activity type in each heart-rate
+//     zone, every cell with its own accuracy flag (sessionCost[type].zones[z].ready);
+//   - NEAT and EPOC: an effective NEAT multiplier and an activity scale
+//     (1 + EPOC) fitted against the weight trend; `status.active` once the
+//     daily expenditure they imply is pinned down well enough.
+// The app uses each piece only once it's accurate, and falls back to its
+// standard model piece by piece until then:
+//   - planned sessions use a ready cell's kcal/h (the default model for
+//     scheduled training), otherwise estimatePlannedKcal as usual;
+//   - while active: demand = neat × BMR + scale × session kcal (the fitted
+//     NEAT absorbs the fatigue buffer and the scale is EPOC, so the generic
+//     versions aren't added on top), the training-day floor, day-load carb
+//     periodization, and the under-fueling guard.
+// Fueling minimums by effort shape (pre / during / after) show whenever the
+// mode is on; they don't move any target. With the mode off, dailyRows takes
+// exactly the standard code paths and nothing here is called.
+const RT_CAL_VERSION = 2;
 // Day-load carb anchors (session kcal -> g/kg/day), mirrored from
-// ironman_calibrate.CARB_LOAD_ANCHORS: ~5–7 g/kg easy, 8–10 moderate-long,
+// race_training.CARB_LOAD_ANCHORS: ~5–7 g/kg easy, 8–10 moderate-long,
 // 10–12 big days. Piecewise-linear so there's no cliff between bands.
-const IM_CARB_LOAD_ANCHORS = [[0, 5.0], [600, 6.0], [1200, 7.5], [2000, 9.0], [2800, 10.5], [4000, 12.0]];
-const IM_UNDERFUEL_KCAL = 300;          // 7-day intake this far below calibrated demand -> warning
-const IM_WEIGHT_DROP_PCT_PER_WEEK = 0.3; // smoothed trend falling faster than this -> warning
-const IM_FUEL_MIN_SESSION_MIN = 75;      // in-session fueling shown for planned sessions this long or longer
-const IM_DEFAULT_GUT_CARB_G_PER_H = 90;  // profile.imGutCarbGPerH default — long-ride ceiling when the plan gives none
-// profile.imLightDayMaxKcal: a training day whose predicted (calibrated)
-// session kcal is at or below this counts as "light" — the trend's slow
-// pull-down still lands there instead of being swallowed by the floor.
-const IM_LIGHT_DAY_DEFAULT_KCAL = 500, IM_LIGHT_DAY_MIN_KCAL = 100, IM_LIGHT_DAY_MAX_KCAL = 2000;
-function getImLightDayMaxKcal(profile) {
-  const v = parseFloat(profile.imLightDayMaxKcal);
-  return isNaN(v) ? IM_LIGHT_DAY_DEFAULT_KCAL : Math.min(IM_LIGHT_DAY_MAX_KCAL, Math.max(IM_LIGHT_DAY_MIN_KCAL, v));
+const RT_CARB_LOAD_ANCHORS = [[0, 5.0], [600, 6.0], [1200, 7.5], [2000, 9.0], [2800, 10.5], [4000, 12.0]];
+const RT_UNDERFUEL_KCAL = 300;          // 7-day intake this far below personalized demand -> warning
+const RT_WEIGHT_DROP_PCT_PER_WEEK = 0.3; // smoothed trend falling faster than this -> warning
+const RT_DEFAULT_GUT_CARB_G_PER_H = 90;  // profile.rtGutCarbGPerH default — long-session ceiling when the plan gives none
+// profile.rtLightDayMaxKcal: a training day whose predicted session kcal is
+// at or below this counts as "light" — the trend's slow pull-down still
+// lands there instead of being swallowed by the training-day floor.
+const RT_LIGHT_DAY_DEFAULT_KCAL = 500, RT_LIGHT_DAY_MIN_KCAL = 100, RT_LIGHT_DAY_MAX_KCAL = 2000;
+function getRtLightDayMaxKcal(profile) {
+  const v = parseFloat(profile.rtLightDayMaxKcal);
+  return isNaN(v) ? RT_LIGHT_DAY_DEFAULT_KCAL : Math.min(RT_LIGHT_DAY_MAX_KCAL, Math.max(RT_LIGHT_DAY_MIN_KCAL, v));
+}
+function getRtGutCarbGPerH(profile) {
+  return Math.min(120, Math.max(40, parseFloat(profile.rtGutCarbGPerH) || RT_DEFAULT_GUT_CARB_G_PER_H));
+}
+// IronMan-mode profile fields -> Race Training Mode ones (read once on load;
+// the old keys are dropped on the next profile save).
+function migrateIronmanProfile(p) {
+  if (!p) return p;
+  const out = { ...p };
+  if (out.raceTrainingMode === undefined && out.ironmanMode !== undefined) out.raceTrainingMode = !!out.ironmanMode;
+  if (out.rtGutCarbGPerH === undefined && out.imGutCarbGPerH !== undefined) out.rtGutCarbGPerH = out.imGutCarbGPerH;
+  if (out.rtLightDayMaxKcal === undefined && out.imLightDayMaxKcal !== undefined) out.rtLightDayMaxKcal = out.imLightDayMaxKcal;
+  delete out.ironmanMode; delete out.imGutCarbGPerH; delete out.imLightDayMaxKcal;
+  return out;
 }
 
-function imCalibrationReady(profile, cal) {
-  return !!(profile.ironmanMode && cal && cal.energyBalance && cal.sessionCost
-    && parseFloat(cal.energyBalance.neat) > 0 && parseFloat(cal.energyBalance.activityScale) > 0);
+// What the mode can use right now: null with the mode off; otherwise the
+// calibration (null until one is fitted) and whether NEAT/EPOC are active.
+function rtModel(profile, cal) {
+  if (!profile.raceTrainingMode) return null;
+  const ok = !!(cal && cal.version === RT_CAL_VERSION && cal.sessionCost && cal.energyBalance);
+  const eb = ok ? cal.energyBalance : null;
+  const active = !!(ok && cal.status && cal.status.active && parseFloat(eb.neat) > 0 && parseFloat(eb.activityScale) > 0);
+  return { cal: ok ? cal : null, active, neat: active ? parseFloat(eb.neat) : null, scale: active ? parseFloat(eb.activityScale) : null };
 }
-// Why a goal switch can look like it does nothing in IronMan mode: on a
-// training day goal adjustment + trend correction that nets below zero is
-// swallowed by the training-day floor (Target = calibrated demand), so
-// maintain/build/lose all show the same number there. Summarizes the
-// upcoming rows (today onward) for the Goal card and the Dashboard panel.
-function imGoalFloorSummary(rows) {
-  const training = rows.filter((r) => r.imMode && r.imFloorKcal > 0);
-  const floored = training.filter((r) => r.imFloorApplied);
+// One personalized cost cell: { rate kcal/h, ready, relSe, reason } or null.
+function rtCell(rt, activityType, zone) {
+  if (!rt || !rt.cal) return null;
+  const d = rt.cal.sessionCost[normalizeActivityType(activityType)];
+  if (!d) return null;
+  const z = Math.min(5, Math.max(1, parseInt(zone, 10) || 2));
+  const c = (d.zones || {})[z];
+  const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
+  return c && rate > 0 ? { rate, ready: !!c.ready, relSe: c.relSe, reason: c.reason } : null;
+}
+// Personalized kcal for one planned session, or null when its type/zone
+// cell isn't accurate yet — the caller then uses the standard
+// estimatePlannedKcal. A session modeled on a picked actual activity
+// (sourceActivity) is an explicit choice and keeps winning.
+function rtPlannedSessionKcal(rt, session, durationMin) {
+  const src = session.sourceActivity;
+  if (src && src.durationMin > 0 && src.kcal > 0) return null;
+  const c = rtCell(rt, session.activityType, session.zone);
+  return c && c.ready ? c.rate * (durationMin / 60) : null;
+}
+// Why a goal switch can look like it does nothing: on a training day goal
+// adjustment + trend correction that nets below zero is swallowed by the
+// training-day floor (Target = personalized demand), so maintain/build/lose
+// all show the same number there. Summarizes the upcoming rows (today
+// onward) for the Goal card and the Dashboard panel.
+function rtGoalFloorSummary(rows) {
+  const training = rows.filter((r) => r.rtMode && r.rtFloorKcal > 0);
+  const floored = training.filter((r) => r.rtFloorApplied);
   if (!floored.length) return null;
   const first = floored[0];
   return {
     trainingDays: training.length, flooredDays: floored.length,
-    restDays: rows.filter((r) => r.imMode && !(r.imFloorKcal > 0)).length,
-    goalKcal: first.imGoalKcal, trendKcal: first.imTrendKcal, goalSign: first.imGoalSign,
-    netKcal: first.imGoalKcal + first.imTrendKcal,
+    restDays: rows.filter((r) => r.rtMode && !(r.rtFloorKcal > 0)).length,
+    goalKcal: first.rtGoalKcal, trendKcal: first.rtTrendKcal, goalSign: first.rtGoalSign,
+    netKcal: first.rtGoalKcal + first.rtTrendKcal,
     repaidKcal: first.repaidKcal || 0,
     date: first.date, label: first.label,
   };
 }
-function imInterp(anchors, x) {
+function rtInterp(anchors, x) {
   if (x <= anchors[0][0]) return anchors[0][1];
   for (let i = 1; i < anchors.length; i++) {
     const [x0, y0] = anchors[i - 1], [x1, y1] = anchors[i];
@@ -1164,64 +1209,122 @@ function imInterp(anchors, x) {
   }
   return anchors[anchors.length - 1][1];
 }
-function imCarbGPerKgForLoad(sessionKcal) {
-  return imInterp(IM_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
-}
-// Calibrated (unscaled) kcal for one planned session, or null when the
-// discipline has no calibrated rate (Other/race entries) — the caller
-// then falls back to the ordinary estimatePlannedKcal.
-function imPlannedSessionKcal(cal, session, durationMin) {
-  const src = session.sourceActivity;
-  if (src && src.durationMin > 0 && src.kcal > 0) return (src.kcal / src.durationMin) * durationMin; // explicit user choice still wins
-  const disc = IM_DISC[session.activityType];
-  const d = disc && cal.sessionCost[disc];
-  if (!d) return null;
-  const z = Math.min(5, Math.max(1, parseInt(session.zone, 10) || 2));
-  const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
-  return rate > 0 ? rate * (durationMin / 60) : null;
+function rtCarbGPerKgForLoad(sessionKcal) {
+  return rtInterp(RT_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
 }
 // Strava calories with the athlete's manual activity-kcal-overrides applied
-// (IronMan mode only — the ordinary model has never consulted that key).
-function imStravaKcal(act, kcalOverrides) {
+// (only while the mode is active — the fit itself uses the overrides, the
+// standard model has never consulted that key).
+function rtStravaKcal(act, kcalOverrides) {
   const ov = kcalOverrides && kcalOverrides[`strava-${act.id}`];
   if (typeof ov === "number" && ov >= 0) return ov;
   return (typeof act.calories === "number" && act.calories > 0)
     ? act.calories
     : (typeof act.kilojoules === "number" ? act.kilojoules / 4.184 / 0.24 : 0);
 }
-// In-session fueling for a planned session >= IM_FUEL_MIN_SESSION_MIN. The
-// plan's own `fuel` (carried through by schedule_sync) wins field by field;
-// otherwise defaults by duration/intensity, capped by how much the athlete's
-// gut is currently trained to take on long rides (profile.imGutCarbGPerH).
-function imSessionFuel(session, durationMin, gutCarbGPerH) {
-  if (!(durationMin >= IM_FUEL_MIN_SESSION_MIN)) return null;
-  const t = session.activityType;
-  if (t !== "Ride" && t !== "Run") return null; // swims/strength: fuel before/after, not during
-  const z = parseInt(session.zone, 10) || 2;
-  const gut = Math.min(120, Math.max(40, parseFloat(gutCarbGPerH) || IM_DEFAULT_GUT_CARB_G_PER_H));
-  let carb;
-  if (t === "Ride") carb = durationMin >= 180 ? gut : durationMin >= 120 ? Math.min(gut, 75) : 60;
-  else carb = durationMin >= 120 ? Math.min(gut, 75) : 60;
-  if (z >= 4 && durationMin < 120) carb = Math.min(carb, 60);
-  const fluid = Math.min(1000, 500 + (z >= 3 ? 150 : 0) + (durationMin >= 180 ? 150 : 0) + (t === "Run" ? 100 : 0));
-  const sodium = Math.min(1000, 500 + (durationMin >= 150 ? 200 : 0) + (z >= 3 ? 100 : 0) + (durationMin >= 240 ? 200 : 0));
-  const planFuel = session.fuel || {};
-  const pick = (k, v) => (typeof planFuel[k] === "number" ? planFuel[k] : v);
-  const out = {
-    carbGPerH: pick("carbGPerH", carb), fluidMlPerH: pick("fluidMlPerH", fluid), sodiumMgPerH: pick("sodiumMgPerH", sodium),
-    fromPlan: typeof planFuel.carbGPerH === "number",
-  };
-  const hours = durationMin / 60;
-  return { ...out, totalCarbG: out.carbGPerH * hours, totalFluidMl: out.fluidMlPerH * hours, totalSodiumMg: out.sodiumMgPerH * hours };
+
+// ---------- effort shapes + fueling minimums ----------
+// A planned session (or a brick chain, taken as one continuous effort) is
+// classified by duration, zone and sport into a shape, and each shape has
+// fueling MINIMUMS before, during and after. In-session carbs are the
+// shape's floor raised toward the athlete's trained gut ceiling
+// (profile.rtGutCarbGPerH) for long efforts; runs cap lower (gut tolerance),
+// swims and strength fuel around the session, not in it. A plan's own
+// `fuel` (carried through by schedule_sync) wins field by field. The
+// estimated carb burn is the session's kcal/h (personalized when ready) ×
+// the zone's typical carbohydrate share of energy.
+const RT_CARB_SHARE_BY_ZONE = { 1: 0.45, 2: 0.55, 3: 0.7, 4: 0.85, 5: 0.95 };
+const RT_EFFORT_SHAPES = {
+  recovery: { label: "Easy / recovery", pre: null, post: null, note: "Normal meals; nothing extra needed." },
+  steady: { label: "Steady aerobic", pre: null, post: [0.8, 0.25], note: "Carbs in-session past ~75 min." },
+  long: { label: "Long endurance", pre: [1, 2], post: [1.0, 0.3], note: "Practise race-day fueling: start early, every 15–20 min." },
+  intensity: { label: "Short intensity", pre: [1, 1.5], post: [1.0, 0.3], note: "Arrive fuelled — glycogen limits quality work." },
+  raceSpecific: { label: "Long race-specific", pre: [1.5, 2], post: [1.2, 0.3], note: "Race-pace work at race-day intake: rehearse the plan." },
+  strength: { label: "Strength", pre: null, post: [0.5, 0.3], note: "Protein soon after; carbs if endurance work follows." },
+};
+const RT_FUEL_MIN_SESSION_MIN = 60; // shorter sessions get no in-session carbs
+function rtEffortShape(activityType, zone, durationMin) {
+  if (activityType === "Strength") return "strength";
+  if (zone >= 4 && durationMin < 120) return "intensity";
+  if (zone >= 3 && durationMin >= 120) return "raceSpecific";
+  if (durationMin >= 150) return "long";
+  if (zone <= 1 || durationMin < 60) return "recovery";
+  return "steady";
 }
-function imIsKeySession(session) {
+// In-session minimum for one leg of a given shape: { carbGPerH, fluidMlPerH,
+// sodiumMgPerH } or null when nothing is taken in-session.
+function rtInSessionFuel(shape, leg, effortMin, gut, planFuel) {
+  const t = leg.activityType;
+  const z = parseInt(leg.zone, 10) || 2;
+  let carb = 0;
+  if ((t === "Ride" || t === "Run" || t === "Other") && effortMin >= RT_FUEL_MIN_SESSION_MIN && shape !== "recovery" && shape !== "strength") {
+    if (shape === "long" || shape === "raceSpecific") carb = effortMin >= 180 ? gut : Math.min(gut, 75);
+    else if (effortMin >= 150) carb = Math.min(gut, 75);
+    else if (effortMin >= 90) carb = 60;
+    else carb = shape === "steady" && effortMin < 75 ? 0 : 30;
+    if (t === "Run") carb = Math.min(carb, Math.min(gut, 75)); // running guts tolerate less
+  }
+  const pf = planFuel || {};
+  if (!carb && typeof pf.carbGPerH !== "number") return null;
+  const fluid = Math.min(1000, 500 + (z >= 3 ? 150 : 0) + (effortMin >= 180 ? 150 : 0) + (t === "Run" ? 100 : 0));
+  const sodium = Math.min(1000, 500 + (effortMin >= 150 ? 200 : 0) + (z >= 3 ? 100 : 0) + (effortMin >= 240 ? 200 : 0));
+  const pick = (k, v) => (typeof pf[k] === "number" ? pf[k] : v);
+  return { carbGPerH: pick("carbGPerH", carb), fluidMlPerH: pick("fluidMlPerH", fluid), sodiumMgPerH: pick("sodiumMgPerH", sodium),
+    fromPlan: typeof pf.carbGPerH === "number" };
+}
+// A day's planned sessions grouped into efforts: a brick chain (followsId)
+// is one effort, everything else its own.
+function rtDayEfforts(sessions) {
+  const ordered = orderDaySessions(sessions);
+  const efforts = [];
+  const byLink = new Map();
+  for (const s of ordered) {
+    const prev = s.after ? byLink.get(sessionLinkId(s.after)) : null;
+    if (prev) prev.legs.push(s);
+    else efforts.push({ legs: [s] });
+    byLink.set(sessionLinkId(s), prev || efforts[efforts.length - 1]);
+  }
+  return efforts;
+}
+// Fueling plan for each effort on a planned day. kcalFor(session) returns
+// { kcal, personalized } for one leg (the same estimate the day's demand used).
+function rtSessionFueling(sessions, kcalFor, weightKg, gut) {
+  return rtDayEfforts(sessions).map(({ legs }) => {
+    const durationMin = legs.reduce((s, l) => s + (l.durationMin || 0), 0);
+    const zone = durationMin > 0 ? Math.round(legs.reduce((s, l) => s + (parseInt(l.zone, 10) || 2) * l.durationMin, 0) / durationMin) : 2;
+    const type = legs.length === 1 ? legs[0].activityType : (legs.every((l) => l.activityType === "Strength") ? "Strength" : "Brick");
+    const shapeId = rtEffortShape(type, zone, durationMin);
+    const shape = RT_EFFORT_SHAPES[shapeId];
+    let kcal = 0, carbBurnG = 0, personalized = true;
+    const legPlans = legs.map((l) => {
+      const k = kcalFor(l);
+      kcal += k.kcal;
+      personalized = personalized && k.personalized;
+      carbBurnG += k.kcal * (RT_CARB_SHARE_BY_ZONE[parseInt(l.zone, 10) || 2] || 0.6) / 4;
+      const fuel = rtInSessionFuel(shapeId, l, durationMin, gut, l.fuel);
+      const hours = (l.durationMin || 0) / 60;
+      return { session: l, fuel, totalCarbG: fuel ? fuel.carbGPerH * hours : 0, kcal: k.kcal, personalized: k.personalized };
+    });
+    const range = (r) => (r && weightKg ? [r[0] * weightKg, r[1] * weightKg] : null);
+    return {
+      shape: shapeId, label: shape.label, note: shape.note, legs: legPlans, durationMin, zone,
+      brick: legs.length > 1, kcal, personalized,
+      carbBurnGPerH: durationMin > 0 ? carbBurnG / (durationMin / 60) : 0,
+      inSessionCarbG: legPlans.reduce((s, l) => s + l.totalCarbG, 0),
+      preCarbG: range(shape.pre),
+      postCarbG: shape.post && weightKg ? shape.post[0] * weightKg : null,
+      postProteinG: shape.post && weightKg ? shape.post[1] * weightKg : null,
+    };
+  });
+}
+function rtIsKeySession(session) {
   return session.key === true || (parseInt(session.zone, 10) || 0) >= 4 || session.durationMin >= 120;
 }
 // Forward-only local-linear Kalman filter over the weigh-ins (level kg,
-// slope kg/day) — same model as ironman_calibrate.weight_trend minus the
+// slope kg/day) — same model as race_training.weight_trend minus the
 // hindsight smoother, since the dashboard wants "as of the latest weigh-in".
 // Daily steps, so sparse logging just widens the uncertainty.
-function imWeightTrend(weightLog) {
+function rtWeightTrend(weightLog) {
   const keys = Object.keys(weightLog).filter((k) => typeof weightLog[k] === "number").sort();
   if (keys.length < 5) return null;
   const R = 0.45 * 0.45, Ql = 0.02 * 0.02, Qs = 0.002 * 0.002;
@@ -1246,10 +1349,13 @@ function imWeightTrend(weightLog) {
   return { date: keys[keys.length - 1], levelKg: x0, slopeKgPerWeek: x1 * 7, slopeSdKgPerWeek: Math.sqrt(Math.max(0, p11)) * 7,
     pctPerWeek: (x1 * 7 / x0) * 100 };
 }
-async function apiIronmanCalibrate() {
-  const res = await fetchWithRetry("/api/ironman/calibrate", { method: "POST" });
+async function apiRaceTrainingCalibrate() {
+  const res = await fetchWithRetry("/api/race-training/calibrate", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tzOffsetMin: -new Date().getTimezoneOffset() }),
+  });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Calibration failed (${res.status}).`);
+  if (!res.ok) throw new Error(data.error || `Re-fit failed (${res.status}).`);
   return data.calibration;
 }
 
@@ -1340,7 +1446,7 @@ function App() {
     targetWeightKg: "",
     trendCalibration: true,
     trendMaxDeficitKcal: TREND_DEFICIT_DEFAULT_KCAL,
-    imLightDayMaxKcal: IM_LIGHT_DAY_DEFAULT_KCAL,
+    rtLightDayMaxKcal: RT_LIGHT_DAY_DEFAULT_KCAL,
     targetWindowDays: DEFAULT_TARGET_WINDOW_DAYS,
     proteinGPerKg: 1.0,
     minFatG: 100,
@@ -1391,15 +1497,16 @@ function App() {
   const [macrosfirstPushing, setMacrosfirstPushing] = useState(false);
   const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
 
-  // IronMan mode: fitted calibration (store key `ironman-calibration`) and
-  // the athlete's manual per-activity kcal corrections. Only fetched while
-  // the mode is on, so with it off the app's requests are exactly as before.
-  const [imCal, setImCal] = useState(null);
+  // Race Training Mode: the fitted personal models (store key
+  // `race-training-calibration`) and the athlete's manual per-activity kcal
+  // corrections. Only fetched while the mode is on, so with it off the app's
+  // requests are exactly as before.
+  const [rtCal, setRtCal] = useState(null);
   const [kcalOverrides, setKcalOverrides] = useState({});
-  const [imCalibrating, setImCalibrating] = useState(false);
-  const [imCalError, setImCalError] = useState(null);
-  const [imProjection, setImProjection] = useState(null);
-  const [imProjectionError, setImProjectionError] = useState(null);
+  const [rtCalibrating, setRtCalibrating] = useState(false);
+  const [rtCalError, setRtCalError] = useState(null);
+  const [rtProjection, setRtProjection] = useState(null);
+  const [rtProjectionError, setRtProjectionError] = useState(null);
 
   useEffect(() => {
     (async () => {
@@ -1427,7 +1534,7 @@ function App() {
       // and age have no history to draw from — they just come from whatever
       // was saved in the profile originally.
       const latestWeightDate = Object.keys(w).sort().pop();
-      const merged = { ...(p || {}) };
+      const merged = migrateIronmanProfile({ ...(p || {}) });
       if (latestWeightDate) merged.weightKg = String(w[latestWeightDate]);
       if (p || latestWeightDate) setProfile((prev) => ({ ...prev, ...merged }));
 
@@ -1461,40 +1568,67 @@ function App() {
 
   useEffect(() => { if (loaded) storageSet("profile", profile); }, [profile, loaded]);
 
+  // Loads the saved models when the mode is turned on. If there are none
+  // yet (or only an IronMan-era calibration), fits them right away; from
+  // then on the server keeps them current by itself, and the dashboard's
+  // Sync re-fits too.
   useEffect(() => {
-    if (!loaded || !profile.ironmanMode) return;
+    if (!loaded || !profile.raceTrainingMode) return;
     let cancelled = false;
-    Promise.all([storageGet("ironman-calibration", null), storageGet("activity-kcal-overrides", {})])
-      .then(([cal, ov]) => { if (!cancelled) { setImCal(cal); setKcalOverrides(ov || {}); } });
+    Promise.all([storageGet("race-training-calibration", null), storageGet("activity-kcal-overrides", {})])
+      .then(([cal, ov]) => {
+        if (cancelled) return;
+        setKcalOverrides(ov || {});
+        if (cal && cal.version === RT_CAL_VERSION) setRtCal(cal);
+        else recalibrateRaceTraining();
+      });
     return () => { cancelled = true; };
-  }, [loaded, profile.ironmanMode]);
+  }, [loaded, profile.raceTrainingMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Whole-plan weekly projection, read straight from the plan files in
-  // configs/schedule_sources/ (training-schedule only ever holds ~8 weeks).
+  // Whole-plan weekly projection (live schedule, plan files past it).
   useEffect(() => {
-    if (!loaded || !profile.ironmanMode) return;
+    if (!loaded || !profile.raceTrainingMode) return;
     let cancelled = false;
-    setImProjectionError(null);
-    fetchWithRetry("/api/ironman/projection")
+    setRtProjectionError(null);
+    fetchWithRetry("/api/race-training/projection")
       .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
       .then(({ ok, d }) => {
         if (cancelled) return;
-        if (!ok || d.error) setImProjectionError(d.error || "Projection request failed.");
-        setImProjection(d);
+        if (!ok || d.error) setRtProjectionError(d.error || "Projection request failed.");
+        setRtProjection(d);
       })
-      .catch((e) => { if (!cancelled) setImProjectionError(e.message || "Could not reach /api/ironman/projection."); });
+      .catch((e) => { if (!cancelled) setRtProjectionError(e.message || "Could not reach /api/race-training/projection."); });
     return () => { cancelled = true; };
-  }, [loaded, profile.ironmanMode, imCal]);
+  }, [loaded, profile.raceTrainingMode, rtCal]);
 
-  async function recalibrateIronman() {
-    setImCalibrating(true);
-    setImCalError(null);
+  async function recalibrateRaceTraining() {
+    setRtCalibrating(true);
+    setRtCalError(null);
     try {
-      setImCal(await apiIronmanCalibrate());
+      const cal = await apiRaceTrainingCalibrate();
+      setRtCal(cal);
+      // The re-fit may have backfilled Strava heart rate into the stored
+      // cache; copy it into this tab's activities (by id, never replacing
+      // them) so its next save doesn't write the old copies back out.
+      const sc = await storageGet("strava-cache", null);
+      const hrById = {};
+      for (const a of (sc && sc.activities) || []) {
+        if (a.average_heartrate != null || a.max_heartrate != null) hrById[a.id] = a;
+      }
+      setStravaData((prev) => {
+        let changed = false;
+        const activities = prev.activities.map((a) => {
+          const h = hrById[a.id];
+          if (!h || (a.average_heartrate != null && a.max_heartrate != null)) return a;
+          changed = true;
+          return { ...a, average_heartrate: a.average_heartrate ?? h.average_heartrate, max_heartrate: a.max_heartrate ?? h.max_heartrate };
+        });
+        return changed ? { ...prev, activities } : prev;
+      });
     } catch (e) {
-      setImCalError(e.message || "Calibration failed.");
+      setRtCalError(e.message || "Re-fit failed.");
     } finally {
-      setImCalibrating(false);
+      setRtCalibrating(false);
     }
   }
 
@@ -1881,6 +2015,9 @@ function App() {
     try {
       await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
       requestMacrosFirstTargetPush();
+      // New activities / food / weigh-ins: re-fit the personal models now
+      // rather than waiting for the server's next poll.
+      if (profile.raceTrainingMode) recalibrateRaceTraining();
     } finally {
       setSyncAllRunning(false);
       setSyncAllFinishedAt(new Date().toISOString());
@@ -1920,11 +2057,16 @@ function App() {
     const todayKey = toLocalISODate(new Date());
     const sortedWeightKeys = Object.keys(weightLog).sort();
     const days = [];
-    // IronMan mode is a layer on top: when `im` is false every branch below
-    // that mentions it is skipped and the day is computed exactly as before.
-    const im = imCalibrationReady(profile, imCal);
-    const imNeat = im ? parseFloat(imCal.energyBalance.neat) : null;
-    const imScale = im ? parseFloat(imCal.energyBalance.activityScale) : null;
+    // Race Training Mode is a layer on top. `rt` is null with the mode off;
+    // `rtActive` (personal NEAT/EPOC, floor, carb periodization) stays false
+    // until the energy-balance model is accurate enough, and a planned
+    // session only uses its personal kcal/h once that cell is. Wherever
+    // they're off, the day is computed exactly as the standard model does.
+    const rt = rtModel(profile, rtCal);
+    const rtActive = !!(rt && rt.active);
+    const rtNeat = rtActive ? rt.neat : null;
+    const rtScale = rtActive ? rt.scale : null;
+    const rtGut = getRtGutCarbGPerH(profile);
     let carryRepaymentKcal = 0; // debt owed to the CURRENT day by the previous day's pre-load borrowing
     // The pre-load carry-forward starts targetWindowDays before the first
     // visible day (those warm-up rows are computed, then dropped), so the
@@ -1955,11 +2097,12 @@ function App() {
       // planned-session estimate (only relevant when nothing's actually
       // synced yet — today or a future day, or a past day not yet uploaded).
       let exerciseKcal = 0, epocKcal = 0, source = null;
+      const plannedKcalById = new Map(); // planned session id -> { kcal, personalized } (Race Training fueling)
       let durationSec = 0, ifWeightedSum = 0;
       if (stravaActs.length) {
         source = "strava";
         for (const a of stravaActs) {
-          const kcal = im ? imStravaKcal(a, kcalOverrides) : (typeof a.calories === "number" && a.calories > 0)
+          const kcal = rtActive ? rtStravaKcal(a, kcalOverrides) : (typeof a.calories === "number" && a.calories > 0)
             ? a.calories
             : (typeof a.kilojoules === "number" ? a.kilojoules / 4.184 / 0.24 : 0);
           exerciseKcal += kcal;
@@ -1983,8 +2126,11 @@ function App() {
         for (const s of scheduledSessions) {
           const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
           const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF; // tapered sessions carry a reduced effective intensity
-          const imKcal = im ? imPlannedSessionKcal(imCal, s, s.durationMin) : null;
-          const kcal = imKcal ?? estimatePlannedKcal(s, s.durationMin, weightForDay, matchedKcalRates); // s.durationMin is already taper-adjusted
+          // Personal kcal/h for this type + HR zone once that cell is accurate;
+          // the standard estimate (matched rates / MET table) until then.
+          const rtKcal = rt ? rtPlannedSessionKcal(rt, s, s.durationMin) : null;
+          const kcal = rtKcal ?? estimatePlannedKcal(s, s.durationMin, weightForDay, matchedKcalRates); // s.durationMin is already taper-adjusted
+          plannedKcalById.set(s.id, { kcal, personalized: rtKcal !== null });
           exerciseKcal += kcal;
           epocKcal += kcal * epocFactorFor(effIF) * profile.epocSensitivity;
           durationSec += s.durationMin * 60;
@@ -1996,7 +2142,8 @@ function App() {
         // race day, same as any other planned session.
         source = "planned";
         const raceIF = raceToday.sourceActivity ? raceToday.sourceActivity.intensityFactor : ZONES[raceToday.zone - 1].if;
-        const kcal = estimatePlannedKcal(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates);
+        const rtRaceKcal = rt ? rtPlannedSessionKcal(rt, raceToday, raceToday.durationMin) : null;
+        const kcal = rtRaceKcal ?? estimatePlannedKcal(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates);
         exerciseKcal += kcal;
         epocKcal += kcal * epocFactorFor(raceIF) * profile.epocSensitivity;
         durationSec += raceToday.durationMin * 60;
@@ -2033,13 +2180,13 @@ function App() {
       let baseline = profile.neatMode === "offset"
         ? dayBmr + (parseFloat(profile.neatOffset) || 0)
         : dayBmr * (parseFloat(profile.neatFactor) || 1.15);
-      if (im) {
+      if (rtActive) {
         // Calibrated: demand = neat × BMR + scale × session kcal. The fitted
         // effective NEAT already absorbs the fatigue buffer and the activity
         // scale absorbs EPOC, so the generic versions are swapped out rather
         // than stacked on top (the EPOC column carries the scale's share).
-        baseline = dayBmr * imNeat;
-        epocKcal = exerciseKcal * (imScale - 1);
+        baseline = dayBmr * rtNeat;
+        epocKcal = exerciseKcal * (rtScale - 1);
         fatigueBuffer = 0;
       }
       const demand = baseline + exerciseKcal + epocKcal + fatigueBuffer;
@@ -2087,13 +2234,13 @@ function App() {
       const effectiveTier = raceLoading ? FUEL_TIERS[FUEL_TIERS.length - 1] : (preloading ? preloadTier : fuelTier);
       const blend = intensityBlend(avgIF);
       const effectiveBlend = raceLoading ? 1 : blend;
-      // IronMan mode: the day's own carbs are the higher of the IOC/Burke
+      // Race Training Mode: the day's own carbs are the higher of the IOC/Burke
       // tier value and a day-load periodization on calibrated session kcal
       // (~5–7 g/kg easy, 8–10 moderate-long, 10–12 big days) — whichever is
       // higher, since under-fueling is the failure mode this mode guards.
       const iocCarbGPerKg = fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
-      const imCarbGPerKg = im ? Math.max(iocCarbGPerKg, imCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
-      const normalCarbTargetG = weightForDay ? weightForDay * (im ? imCarbGPerKg : iocCarbGPerKg) : null;
+      const rtCarbGPerKg = rtActive ? Math.max(iocCarbGPerKg, rtCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
+      const normalCarbTargetG = weightForDay ? weightForDay * (rtActive ? rtCarbGPerKg : iocCarbGPerKg) : null;
       // Sports-science consensus tops classic carb loading out around 10-12
       // g/kg/day — beyond that, extra intake shows no further glycogen
       // benefit and raises GI-distress risk. This cap only clips the
@@ -2103,10 +2250,10 @@ function App() {
       const preloadCapGPerKg = parseFloat(profile.maxPreloadCarbGPerKg) || 12;
       let effectiveCarbGPerKg = effectiveTier.carbLo + (effectiveTier.carbHi - effectiveTier.carbLo) * effectiveBlend;
       if (preloading || raceLoading) effectiveCarbGPerKg = Math.min(effectiveCarbGPerKg, preloadCapGPerKg);
-      // A pre-load/race-load day never drops below the day's own (IronMan)
+      // A pre-load/race-load day never drops below the day's own (Race Training)
       // carbs; an ordinary day just uses them. The borrow/repay below then
       // only ever funds the bump ABOVE that, exactly as it already did.
-      if (im) effectiveCarbGPerKg = (preloading || raceLoading) ? Math.max(imCarbGPerKg, effectiveCarbGPerKg) : imCarbGPerKg;
+      if (rtActive) effectiveCarbGPerKg = (preloading || raceLoading) ? Math.max(rtCarbGPerKg, effectiveCarbGPerKg) : rtCarbGPerKg;
       const carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
       const extraCarbKcal = ((preloading || raceLoading) && carbTargetG !== null && normalCarbTargetG !== null && carbTargetG > normalCarbTargetG)
         ? (carbTargetG - normalCarbTargetG) * 4 : 0;
@@ -2120,21 +2267,21 @@ function App() {
       // today's own share from tomorrow. carryRepaymentKcal itself isn't
       // finalized until after the fat floor below is known — see there.
       const repaidKcal = carryRepaymentKcal; // capture before we overwrite it below
-      // IronMan under-fueling floor: on a training day Target never drops
+      // Race Training under-fueling floor: on a training day Target never drops
       // below calibrated maintenance + that day's session cost (= calibrated
       // demand), whatever the goal, trend correction or pre-load repayment
       // would otherwise subtract. A repayment the floor swallows is handled
       // by the chosen debt strategy exactly like one the macro floor swallows.
       // Exception: on a LIGHT training day (predicted calibrated session kcal
-      // <= profile.imLightDayMaxKcal, no pre-load or race carb-load) a
+      // <= profile.rtLightDayMaxKcal, no pre-load or race carb-load) a
       // negative trend correction — the slow pull-down
       // when weight is rising faster than the goal's rate — still comes
       // through, so it isn't confined to the (often rare) rest days. The goal
       // deficit itself stays rest-day-only.
-      const imLightTrainingDay = im && exerciseKcal > 0 && (exerciseKcal + epocKcal) <= getImLightDayMaxKcal(profile) && !preloading && !raceLoading;
-      const imFloorKcal = im && exerciseKcal > 0 ? demand + (imLightTrainingDay ? Math.min(0, calibrationKcal) : 0) : 0;
+      const rtLightTrainingDay = rtActive && exerciseKcal > 0 && (exerciseKcal + epocKcal) <= getRtLightDayMaxKcal(profile) && !preloading && !raceLoading;
+      const rtFloorKcal = rtActive && exerciseKcal > 0 ? demand + (rtLightTrainingDay ? Math.min(0, calibrationKcal) : 0) : 0;
       const carbDrivenTargetRaw = baseTarget - repaidKcal + borrowedKcal;
-      const carbDrivenTarget = im ? Math.max(carbDrivenTargetRaw, imFloorKcal) : carbDrivenTargetRaw;
+      const carbDrivenTarget = rtActive ? Math.max(carbDrivenTargetRaw, rtFloorKcal) : carbDrivenTargetRaw;
 
       // Protein scales off goal weight (where the athlete's headed), not the
       // day's fluctuating logged weight — unlike carbs/fat, which track
@@ -2249,7 +2396,7 @@ function App() {
         // unrealized remainder rolls forward; capped so an unfundable setup
         // can't compound debt indefinitely (see ROLLOVER_DEBT_CAP_KCAL).
         const targetWithoutRepayBase = weightForDay ? Math.max(baseTarget + borrowedKcal, macroFloorKcal) : (baseTarget + borrowedKcal);
-        const targetWithoutRepay = im ? Math.max(targetWithoutRepayBase, imFloorKcal) : targetWithoutRepayBase;
+        const targetWithoutRepay = rtActive ? Math.max(targetWithoutRepayBase, rtFloorKcal) : targetWithoutRepayBase;
         const realizedRepayment = targetWithoutRepay - target;
         const unrealizedRepayment = Math.max(0, repaidKcal - realizedRepayment);
         carryRepaymentKcal = Math.min(newDebtToday + unrealizedRepayment, ROLLOVER_DEBT_CAP_KCAL);
@@ -2290,7 +2437,7 @@ function App() {
         scheduledSessions, preloading, preloadSession, borrowedKcal, repaidKcal,
         // Every term that sums to this day's Target, in the order the model
         // applies them — the Target vs. intake tooltip renders it as a
-        // stack-up. The floor terms are whatever the IronMan under-fueling
+        // stack-up. The floor terms are whatever the Race Training under-fueling
         // floor and the macro (fat) floor / debt strategy added on top, so
         // the parts always sum exactly to the displayed Target.
         targetStack: {
@@ -2304,11 +2451,11 @@ function App() {
           calibration: calibrationKcal,
           repaid: -repaidKcal,
           borrowed: borrowedKcal,
-          imFloor: carbDrivenTarget - carbDrivenTargetRaw,
+          rtFloor: carbDrivenTarget - carbDrivenTargetRaw,
           macroFloor: targetDisplay - carbDrivenTarget,
           macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading, parseFloat(profile.minFatG) || 100),
           target: targetDisplay,
-          im: !!im,
+          rt: rtActive,
         },
         taper, raceLoading, race: taper?.race || carbLoad?.race || raceToday || null,
         // Weight-change rate over this day's fixed target window (same
@@ -2317,19 +2464,26 @@ function App() {
         goalRateKgWk: dayTrend.insufficient
           ? (weightForDay ? goalParamsForDay.sign * (goalParamsForDay.ratePct / 100) * weightForDay : null)
           : dayTrend.targetWeeklyRateKg,
-        ...(im ? {
-          imGoalKcal: goalAdjustmentKcal, imTrendKcal: calibrationKcal, imGoalSign: goalParamsForDay.sign,
-          imMode: true, imCarbGPerKg, imFloorKcal, imLightTrainingDay,
-          imFloorApplied: imFloorKcal > 0 && carbDrivenTargetRaw < imFloorKcal,
-          imSessionFuel: (source === "planned" ? scheduledSessions : [])
-            .map((s) => ({ session: s, fuel: imSessionFuel(s, s.durationMin, profile.imGutCarbGPerH) }))
-            .filter((x) => x.fuel),
-          imKeySessions: scheduledSessions.filter(imIsKeySession),
+        ...(rtActive ? {
+          rtGoalKcal: goalAdjustmentKcal, rtTrendKcal: calibrationKcal, rtGoalSign: goalParamsForDay.sign,
+          rtMode: true, rtCarbGPerKg, rtFloorKcal, rtLightTrainingDay,
+          rtFloorApplied: rtFloorKcal > 0 && carbDrivenTargetRaw < rtFloorKcal,
+        } : null),
+        // Fueling minimums by effort shape — guidance only, shown whenever
+        // the mode is on (personal or standard session costs alike).
+        ...(rt ? {
+          rtFueling: source === "planned"
+            ? rtSessionFueling(scheduledSessions, (l) => plannedKcalById.get(l.id)
+                || { kcal: estimatePlannedKcal(l, l.durationMin, weightForDay, matchedKcalRates), personalized: false }, weightForDay, rtGut)
+            : [],
+          rtPlannedPersonal: [...plannedKcalById.values()].filter((v) => v.personalized).length,
+          rtPlannedTotal: plannedKcalById.size,
+          rtKeySessions: scheduledSessions.filter(rtIsKeySession),
         } : null),
       });
     }
     return days;
-  }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, imCal, kcalOverrides]);
+  }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides]);
 
   useEffect(() => {
     if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
@@ -2373,33 +2527,38 @@ function App() {
     return () => { cancelled = true; };
   }, [macrosfirstPushRequest]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // IronMan mode's under-fueling guard: 7-day rolling intake vs calibrated
-  // demand, the Kalman-smoothed weight trend, and what's still to eat today.
-  const ironmanStatus = useMemo(() => {
-    if (!imCalibrationReady(profile, imCal)) return null;
+  // Race Training Mode's dashboard state (null with the mode off). While
+  // the models are still learning it carries their progress and the
+  // fueling guidance only; once active, also the under-fueling guard:
+  // 7-day rolling intake vs personalized demand, the Kalman-smoothed weight
+  // trend, and what's still to eat today.
+  const rtStatus = useMemo(() => {
+    const rt = rtModel(profile, rtCal);
+    if (!rt) return null;
     const todayKey = toLocalISODate(new Date());
     const past = dailyRows.filter((r) => r.date < todayKey && r.intake !== null).slice(-7);
     const avgIntake = past.length ? past.reduce((s, r) => s + r.intake, 0) / past.length : null;
     const avgDemand = past.length ? past.reduce((s, r) => s + r.demand, 0) / past.length : null;
     const rollingGap = avgIntake !== null ? avgIntake - avgDemand : null;
-    const trend = imWeightTrend(weightLog);
+    const trend = rtWeightTrend(weightLog);
     const today = dailyRows.find((r) => r.date === todayKey) || null;
     const upcoming = dailyRows.filter((r) => r.date >= todayKey);
-    const recentKey = dailyRows.filter((r) => r.date <= todayKey && r.date >= shiftDateKey(todayKey, -1) && r.imKeySessions && r.imKeySessions.length);
+    const recentKey = dailyRows.filter((r) => r.date <= todayKey && r.date >= shiftDateKey(todayKey, -1) && r.rtKeySessions && r.rtKeySessions.length);
     return {
+      active: rt.active, cal: rt.cal,
       nDays: past.length, avgIntake, avgDemand, rollingGap,
-      underfueled: rollingGap !== null && past.length >= 4 && rollingGap < -IM_UNDERFUEL_KCAL,
+      underfueled: rt.active && rollingGap !== null && past.length >= 4 && rollingGap < -RT_UNDERFUEL_KCAL,
       trend,
-      weightFalling: !!(trend && trend.pctPerWeek < -IM_WEIGHT_DROP_PCT_PER_WEEK),
+      weightFalling: rt.active && !!(trend && trend.pctPerWeek < -RT_WEIGHT_DROP_PCT_PER_WEEK),
       today,
       remainingKcal: today ? today.target - (today.intake || 0) : null,
       remainingCarbG: today && today.carbTargetG !== null ? today.carbTargetG - (today.carbs || 0) : null,
       remainingProteinG: today && today.proteinTargetG !== null ? today.proteinTargetG - (today.protein || 0) : null,
       upcoming, recentKey,
       weightKg: parseFloat(profile.weightKg) || null,
-      goalFloor: imGoalFloorSummary(upcoming),
+      goalFloor: rtGoalFloorSummary(upcoming),
     };
-  }, [dailyRows, weightLog, profile, imCal]);
+  }, [dailyRows, weightLog, profile, rtCal]);
 
 
   const summary = useMemo(() => {
@@ -2553,8 +2712,8 @@ function App() {
             intervalsStatus={intervalsStatus} intervalsSyncedCount={intervalsData.syncedDates.length}
             goalParams={goalParams} trendCorrection={trendCorrection}
             weightTrendAvg={weightTrendAvg} weightGoalStatus={weightGoalStatus}
-            imCal={imCal} imCalibrating={imCalibrating} imCalError={imCalError} onRecalibrate={recalibrateIronman}
-            imGoalFloor={ironmanStatus ? ironmanStatus.goalFloor : null}
+            rtCal={rtCal} rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRecalibrate={recalibrateRaceTraining}
+            rtGoalFloor={rtStatus ? rtStatus.goalFloor : null}
             onFetch={pullAll} fetching={fetching || stravaFetching} fetchError={fetchError}
             rangeDays={rangeDays} setRangeDays={setRangeDays}
             onImportScheduleFile={handleScheduleFile} scheduleImportError={scheduleImportError}
@@ -2605,9 +2764,9 @@ function App() {
             goalParams={goalParams} trendCorrection={trendCorrection} trendCalibration={profile.trendCalibration}
             proteinGPerKg={profile.proteinGPerKg} weightGoalStatus={weightGoalStatus}
             targetWeightKg={parseFloat(profile.targetWeightKg) || null} units={units} targetWindowDays={targetWindowDays}
-            ironmanStatus={ironmanStatus} imProjection={profile.ironmanMode ? imProjection : null}
-            imProjectionError={profile.ironmanMode ? imProjectionError : null}
-            imMissingCalibration={!!profile.ironmanMode && !imCalibrationReady(profile, imCal)} />
+            rtStatus={rtStatus} rtProjection={profile.raceTrainingMode ? rtProjection : null}
+            rtProjectionError={profile.raceTrainingMode ? rtProjectionError : null}
+            rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRtRecalibrate={recalibrateRaceTraining} />
         )}
       </div>
     </div>
@@ -2815,7 +2974,7 @@ function ScheduleImportPanel({ onImportFile, importFileError, importFileNotice }
   );
 }
 
-function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
+function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
   const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
   const units = profile.units || "metric";
   const [weightText, onWeightChange] = useUnitInput(profile.weightKg, units, kgToDisplay, displayToKg, 1);
@@ -3103,16 +3262,16 @@ function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaE
           <Icon path={ICONS.info} size={14} color={dim} />
           <div>BMR uses the Mifflin-St Jeor equation. The training and recovery adjustments beyond that are heuristics commonly used in endurance-coaching practice, not a single peer-reviewed formula — tune the sliders above to match how your coach or experience calibrates it.</div>
         </div>
-        <ExpenditureAudit profile={profile} setProfile={setProfile} />
+        <ExpenditureAudit profile={profile} setProfile={setProfile} rtActive={!!(rtModel(profile, rtCal) || {}).active} />
       </>) },
 
     { id: "goal", title: "Goal", icon: ICONS.trophy, iconColor: amber,
-      keywords: "maintain build lose rate target weight trend calibration window ironman",
+      keywords: "maintain build lose rate target weight trend calibration window race training mode ironman heart rate zones neat epoc fueling",
       summary: goalParams?.label || null,
       content: (
         <GoalCard profile={profile} setProfile={setProfile} goalParams={goalParams} trendCorrection={trendCorrection}
-          weightTrendAvg={weightTrendAvg} weightGoalStatus={weightGoalStatus} imGoalFloor={imGoalFloor}
-          imCal={imCal} imCalibrating={imCalibrating} imCalError={imCalError} onRecalibrate={onRecalibrate} />
+          weightTrendAvg={weightTrendAvg} weightGoalStatus={weightGoalStatus} rtGoalFloor={rtGoalFloor}
+          rtCal={rtCal} rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRecalibrate={onRecalibrate} />
       ) },
 
     { id: "calendar-export", title: "Calendar export", icon: ICONS.calendar,
@@ -3512,7 +3671,7 @@ function recordGoalHistory(p, overrides) {
   return { ...p, ...overrides, goalHistory: filtered };
 }
 
-function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor }) {
+function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor }) {
   const setGoal = (goal) => setProfile((p) => recordGoalHistory(p, { goal }));
   const range = profile.goal === "build" ? GOAL_DEFAULTS.build : profile.goal === "lose" ? GOAL_DEFAULTS.lose : null;
   const rateKey = profile.goal === "build" ? "buildRatePct" : "loseRatePct";
@@ -3593,8 +3752,8 @@ function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTren
           a slow pull back rather than a hard cut. Falling behind the rate can still be corrected upward by up to +{TREND_CORRECTION_MAX_SURPLUS_KCAL} kcal/day.
         </div>
       </Field>
-      <IronmanModeSettings profile={profile} setProfile={setProfile} imCal={imCal}
-        imCalibrating={imCalibrating} imCalError={imCalError} onRecalibrate={onRecalibrate} />
+      <RaceTrainingSettings profile={profile} setProfile={setProfile} rtCal={rtCal}
+        rtCalibrating={rtCalibrating} rtCalError={rtCalError} onRecalibrate={onRecalibrate} />
       {trendCorrection && (
         <div style={{ marginTop: 12, fontFamily: mono, fontSize: 12, color: dim }}>
           {trendCorrection.insufficient
@@ -3602,20 +3761,20 @@ function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTren
             : `Trend: ${trendCorrection.actualWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.actualWeeklyRateKg, units), 2)} ${wUnit}/wk actual vs ${trendCorrection.targetWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.targetWeeklyRateKg, units), 2)} ${wUnit}/wk target → correction ${trendCorrection.correctionKcal >= 0 ? "+" : ""}${fmt(trendCorrection.correctionKcal)} kcal/day`}
         </div>
       )}
-      {imGoalFloor && <ImGoalFloorNote info={imGoalFloor} goalLabel={goalParams.label} lightDayMaxKcal={getImLightDayMaxKcal(profile)} />}
+      {rtGoalFloor && <RtGoalFloorNote info={rtGoalFloor} goalLabel={goalParams.label} lightDayMaxKcal={getRtLightDayMaxKcal(profile)} />}
     </div>
   );
 }
 
 // Explains, in the Goal card, why switching maintain/build/lose leaves a
-// training day's Target unchanged in IronMan mode (see imGoalFloorSummary).
+// training day's Target unchanged in Race Training Mode (see rtGoalFloorSummary).
 // Setup -> Model tuning: "Estimate from my data". Server-side
 // expenditure_audit.py measures what you actually burn outside logged
 // workouts — logged intake minus the smoothed weight change (x 7700) minus
 // device exercise kcal — and compares it with this model's BMR x NEAT +
 // EPOC + fatigue buffer. Apply sets neatFactor / neatOffset so the app's
 // demand matches what was observed, leaving EPOC and the buffer as they are.
-function ExpenditureAudit({ profile, setProfile }) {
+function ExpenditureAudit({ profile, setProfile, rtActive }) {
   const [days, setDays] = useState(56);
   const [audit, setAudit] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -3694,8 +3853,8 @@ function ExpenditureAudit({ profile, setProfile }) {
                 : <>Suggested NEAT factor <b>{rec.neatFactor}×</b> ± {rec.neatFactorSd} (now {curValue}×)</>}
               {" "}· confidence {rec.confidence}{rec.changeSuggested ? "" : " · within noise of the current setting"}
             </span>
-            {profile.ironmanMode
-              ? <span style={{ fontSize: 11.5, color: dim }}>IronMan mode uses its own calibrated NEAT — Recalibrate in Goal instead.</span>
+            {profile.raceTrainingMode && rtActive
+              ? <span style={{ fontSize: 11.5, color: dim }}>Race Training Mode is using your personal NEAT — it re-fits on its own (Setup → Goal).</span>
               : <button disabled={alreadyApplied}
                   onClick={() => setProfile((pr) => offsetMode ? { ...pr, neatOffset: String(rec.neatOffset) } : { ...pr, neatFactor: String(Math.min(1.8, Math.max(1.0, rec.neatFactor))) })}
                   style={{ padding: "5px 12px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: alreadyApplied ? "default" : "pointer", border: "none", background: alreadyApplied ? line : amber, color: ink }}>
@@ -3752,7 +3911,7 @@ function ExpenditureAudit({ profile, setProfile }) {
   );
 }
 
-function ImGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
+function RtGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
   const signed = (v) => `${v >= 0 ? "+" : "−"}${fmt(Math.abs(v))}`;
   const allTraining = info.flooredDays === info.trainingDays;
   return (
@@ -3760,11 +3919,11 @@ function ImGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
       <b>Goal masked on {info.flooredDays} of {info.trainingDays} upcoming training day{info.trainingDays === 1 ? "" : "s"}.</b>{" "}
       On {info.label}, {goalLabel.toLowerCase()} adds {signed(info.goalKcal)} kcal and trend calibration {signed(info.trendKcal)} kcal
       {info.repaidKcal > 0 ? `, and a pre-load repayment takes ${fmt(info.repaidKcal)} kcal` : ""} — net {signed(info.netKcal - info.repaidKcal)} kcal,
-      which would put Target below calibrated demand, so IronMan mode's training-day floor pins it to demand instead.
+      which would put Target below your personal demand, so Race Training Mode's training-day floor pins it to demand instead.
       {info.goalSign >= 0 && info.trendKcal < 0
         ? ` You're already gaining faster than this goal's rate, so the trend correction cancels the surplus; switching maintain ↔ build won't change those days. On light training days (≤ ${fmt(lightDayMaxKcal)} kcal of training) the trend's small deficit still applies.`
         : info.goalSign < 0
-        ? " A deficit only lands on rest days in IronMan mode."
+        ? " A deficit only lands on rest days in Race Training Mode."
         : ""}
       {" "}{info.restDays > 0
         ? `Rest days (${info.restDays} upcoming) still follow the goal.`
@@ -3773,55 +3932,148 @@ function ImGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
   );
 }
 
-// Setup -> Goal: the IronMan-mode toggle plus a readout of what the fitted
-// calibration says, and a button to re-fit it from the latest data.
-function IronmanModeSettings({ profile, setProfile, imCal, imCalibrating, imCalError, onRecalibrate }) {
-  const on = !!profile.ironmanMode;
-  const eb = imCal && imCal.energyBalance;
-  const sc = imCal && imCal.sessionCost;
-  const gut = parseFloat(profile.imGutCarbGPerH) || IM_DEFAULT_GUT_CARB_G_PER_H;
+// Setup -> Goal: the Race Training Mode toggle, how far the personal models
+// are from being used, what they currently say (session cost per activity
+// type and HR zone, NEAT, EPOC, and how they've moved), and its settings.
+function RaceTrainingSettings({ profile, setProfile, rtCal, rtCalibrating, rtCalError, onRecalibrate }) {
+  const on = !!profile.raceTrainingMode;
+  const cal = rtCal && rtCal.version === RT_CAL_VERSION ? rtCal : null;
+  const eb = cal && cal.energyBalance;
+  const sc = cal && cal.sessionCost;
+  const active = !!(cal && cal.status && cal.status.active);
+  const gut = getRtGutCarbGPerH(profile);
+  const [hrText, setHrText] = useState(profile.hrMaxBpm ? String(profile.hrMaxBpm) : "");
+  useEffect(() => { setHrText(profile.hrMaxBpm ? String(profile.hrMaxBpm) : ""); }, [profile.hrMaxBpm]);
+  const commitHr = () => {
+    const v = parseFloat(hrText);
+    const next = v >= 120 && v <= 230 ? Math.round(v) : "";
+    if (String(next) !== String(profile.hrMaxBpm || "")) setProfile((p) => ({ ...p, hrMaxBpm: next }));
+    setHrText(next ? String(next) : "");
+  };
+  const signed = (v) => `${v >= 0 ? "+" : "−"}${fmt(Math.abs(v))}`;
+  const history = cal ? (cal.history || []).slice(-6).reverse() : [];
+  const cellStyle = { padding: "3px 8px", textAlign: "right", fontFamily: mono, whiteSpace: "nowrap" };
   return (
     <div style={{ marginTop: 18, paddingTop: 16, borderTop: `1px solid ${line}` }}>
       <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer", fontWeight: 600 }}>
-        <input type="checkbox" checked={on} onChange={(e) => setProfile((p) => ({ ...p, ironmanMode: e.target.checked }))} />
-        IronMan mode
+        <input type="checkbox" checked={on} onChange={(e) => setProfile((p) => ({ ...p, raceTrainingMode: e.target.checked }))} />
+        Race Training Mode
       </label>
       <div style={{ fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 }}>
-        Uses your own calibrated session costs and NEAT (fitted from your Strava calories and weight trend) instead of the
-        generic MET/NEAT numbers, never lets a training day's target drop below calibrated demand, periodizes carbs by day
-        load, and shows in-session fueling, a recovery prompt, an under-fueling warning and a whole-plan projection.
+        Learns from your logged activities, food and weigh-ins what each kind of session costs you per hour in each heart-rate zone,
+        and how much you burn outside training (NEAT) and after it (EPOC), re-fitting on its own as new data comes in. Planned sessions
+        are then costed with your own numbers, a training day's target never drops below your personal demand, carbs follow the day's load,
+        and every planned session gets fueling minimums for its effort shape. Each model is only used once it's accurate; until
+        then the standard model fills in, and it switches over by itself.
       </div>
       {on && (
         <div style={{ marginLeft: 24, marginTop: 10 }}>
-          {eb && !eb.insufficient ? (
-            <div style={{ fontFamily: mono, fontSize: 11.5, color: dim, lineHeight: 1.7 }}>
-              <div>Effective NEAT <b style={{ color: paper }}>{fmt(eb.neat, 2)}×</b> BMR (±{fmt(eb.neatSd, 2)}) · activity scale <b style={{ color: paper }}>{fmt(eb.activityScale, 2)}×</b> (±{fmt(eb.activityScaleSd, 2)})</div>
-              <div>Fitted maintenance over the window: <b style={{ color: paper }}>{fmt(eb.meanDailyExpenditure)} ± {fmt(eb.meanDailyExpenditureSd)}</b> kcal/day</div>
-              {sc && ["Ride", "Run", "Swim"].map((d) => sc[d] && (
-                <div key={d}>{d} kcal/h Z1–Z5: {[1, 2, 3, 4, 5].map((z) => fmt(sc[d].kcalPerHourByZone[z])).join(" / ")}</div>
-              ))}
-              <div>Fitted {imCal.fittedOn || (imCal.fittedAt || "").slice(0, 10)} · weigh-ins {imCal.dataWindow?.weighIns?.join(" → ") || "—"}</div>
-            </div>
+          {!cal ? (
+            <div style={{ fontSize: 11.5, color: amber }}>{rtCalibrating ? "Fitting your models…" : "No models fitted yet."}</div>
           ) : (
-            <div style={{ fontSize: 11.5, color: amber }}>No calibration yet — targets stay on the standard model until one is fitted.</div>
+            <>
+              <div style={{ fontSize: 12.5, marginBottom: 8 }}>
+                <b style={{ color: active ? mint : amber }}>{active ? "Active" : "Learning"}</b>
+                <span style={{ color: dim }}>
+                  {active
+                    ? ` — personal NEAT / EPOC in use since ${cal.status.activeSince}.`
+                    : " — targets use the standard model for now."}
+                  {" "}Last fitted {cal.fittedOn}; re-fits automatically when your data changes.
+                </span>
+              </div>
+              <RtReadiness cal={cal} />
+              {eb && !eb.insufficient && (
+                <div style={{ fontFamily: mono, fontSize: 11.5, color: dim, lineHeight: 1.7, marginTop: 10 }}>
+                  <div>NEAT <b style={{ color: paper }}>{fmt(eb.neat, 2)}× BMR</b> (±{fmt(eb.neatSd, 2)}) ≈ {signed(eb.neatKcalPerDay || 0)} ± {fmt(eb.neatKcalPerDaySd)} kcal/day above BMR</div>
+                  <div>EPOC <b style={{ color: paper }}>{fmt(eb.epocPct, 1)}%</b> of session kcal (±{fmt(eb.epocPctSd, 1)}) ≈ {signed(eb.epocKcalPerDay || 0)} kcal/day · net of device bias</div>
+                  <div>Maintenance over the last {cal.energyBalanceWindow ? `${cal.energyBalanceWindow.start} → ${cal.energyBalanceWindow.end}` : "window"}: <b style={{ color: paper }}>{fmt(eb.meanDailyExpenditure)} ± {fmt(eb.meanDailyExpenditureSd)}</b> kcal/day</div>
+                </div>
+              )}
+              {sc && (
+                <div style={{ overflowX: "auto", marginTop: 10 }}>
+                  <table style={{ fontSize: 11.5, borderCollapse: "collapse" }}>
+                    <thead>
+                      <tr style={{ color: dim }}>
+                        <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>kcal/h</th>
+                        {ZONES.map((z) => <th key={z.n} style={{ ...cellStyle, fontFamily: "inherit" }} title={z.hrPct}>Z{z.n}</th>)}
+                        <th style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>Max HR</th>
+                        <th style={{ ...cellStyle, fontFamily: "inherit" }}>Sessions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ACTIVITY_TYPES.map((t) => sc[t] && (
+                        <tr key={t}>
+                          <td style={{ ...cellStyle, textAlign: "left", fontFamily: "inherit" }}>{t}</td>
+                          {[1, 2, 3, 4, 5].map((z) => {
+                            const c = sc[t].zones[z] || {};
+                            return (
+                              <td key={z} style={{ ...cellStyle, color: c.ready ? paper : dim, fontWeight: c.ready ? 600 : 400, opacity: c.ready ? 1 : 0.6 }}
+                                title={`${t} Z${z} (~${c.refHrBpm} bpm avg): ${fmt(c.kcalPerHour)} kcal/h — ${c.ready ? `in use, ${c.reason}` : `standard estimate in use (${c.reason})`}; ${c.n} session${c.n === 1 ? "" : "s"} in this zone`}>
+                                {fmt(c.kcalPerHour)}{c.ready ? "" : "*"}
+                              </td>
+                            );
+                          })}
+                          <td style={{ ...cellStyle, textAlign: "left", color: dim }} title={sc[t].maxHr ? sc[t].maxHr.source : ""}>{sc[t].maxHr ? `${sc[t].maxHr.bpm} bpm` : "—"}</td>
+                          <td style={{ ...cellStyle, color: dim }}>{sc[t].n}{sc[t].nWithHr < sc[t].n ? ` (${sc[t].nWithHr} HR)` : ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+                    Bold = accurate enough and in use for planned sessions; * = still learning (the standard estimate is used; hover for why).
+                    Zones are % of each sport's max HR (Z1 &lt;60, Z2 60–70, Z3 70–80, Z4 80–90, Z5 90+), from each session's average HR.
+                    Recent sessions count more (half-life {cal.thresholds ? cal.thresholds.costHalfLifeDays : 120} days).
+                  </div>
+                </div>
+              )}
+              {history.length > 1 && (
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ fontSize: 11.5, color: dim, marginBottom: 2 }}>Recent re-fits</div>
+                  <table style={{ fontSize: 11.5, borderCollapse: "collapse", color: dim }}>
+                    <tbody>
+                      {history.map((h) => (
+                        <tr key={h.date}>
+                          <td style={{ ...cellStyle, textAlign: "left" }}>{h.date}</td>
+                          <td style={cellStyle}>{h.maintenance ? `${fmt(h.maintenance)} kcal/d` : "—"}</td>
+                          <td style={cellStyle}>NEAT {fmt(h.neat, 2)}×</td>
+                          <td style={cellStyle}>EPOC {h.epocPct !== null && h.epocPct !== undefined ? `${fmt(h.epocPct, 1)}%` : "—"}</td>
+                          <td style={cellStyle}>{h.readyCells} cells</td>
+                          <td style={{ ...cellStyle, color: h.active ? mint : amber }}>{h.active ? "active" : "learning"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {(cal.notes || []).map((n, i) => <div key={i} style={{ fontSize: 11, color: amber, marginTop: 6 }}>{n}</div>)}
+            </>
           )}
-          <button className="btn-ghost" onClick={onRecalibrate} disabled={imCalibrating} style={{ marginTop: 10, padding: "6px 12px", fontSize: 12 }}>
-            {imCalibrating ? "Calibrating…" : eb ? "Recalibrate from latest data" : "Calibrate now"}
+          <button className="btn-ghost" onClick={onRecalibrate} disabled={rtCalibrating} style={{ marginTop: 10, padding: "6px 12px", fontSize: 12 }}>
+            {rtCalibrating ? "Re-fitting…" : "Re-fit now"}
           </button>
-          {imCalError && <div style={{ marginTop: 6, fontSize: 11.5, color: coral }}>{imCalError}</div>}
-          <Field label={`Long-ride gut ceiling — ${gut} g carb/h`}>
-            <ConfirmRange min="40" max="120" step="5" value={gut} format={(v) => `${v} g/h`}
-              onCommit={(v) => setProfile((p) => ({ ...p, imGutCarbGPerH: v }))} />
+          {rtCalError && <div style={{ marginTop: 6, fontSize: 11.5, color: coral }}>{rtCalError}</div>}
+          <Field label="Max heart rate (bpm)">
+            <input className="inp" type="number" min="120" max="230" value={hrText} placeholder="auto"
+              onChange={(e) => setHrText(e.target.value)} onBlur={commitHr} onKeyDown={(e) => { if (e.key === "Enter") commitHr(); }} style={{ maxWidth: 220 }} />
             <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
-              What your gut is currently trained to absorb on rides ≥3h; used only when a planned session has no <code>fuel</code> of its
-              own. Build toward 90–110 g/h over the block (glucose:fructose mixes), practising in training first.
+              Sets the heart-rate zones for every sport. Leave blank to use intervals.icu's sport settings or each sport's highest
+              recorded heart rates. Takes effect on the next re-fit.
             </div>
           </Field>
-          <Field label={`Light training day — ≤ ${fmt(getImLightDayMaxKcal(profile))} kcal`}>
-            <ConfirmRange min={IM_LIGHT_DAY_MIN_KCAL} max={IM_LIGHT_DAY_MAX_KCAL} step="50" value={getImLightDayMaxKcal(profile)} format={(v) => `≤ ${v} kcal`}
-              onCommit={(v) => setProfile((p) => ({ ...p, imLightDayMaxKcal: parseFloat(v) }))} />
+          <Field label={`Long-session gut ceiling — ${gut} g carb/h`}>
+            <ConfirmRange min="40" max="120" step="5" value={gut} format={(v) => `${v} g/h`}
+              onCommit={(v) => setProfile((p) => ({ ...p, rtGutCarbGPerH: v }))} />
             <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
-              A training day whose predicted session calories (calibrated) are at or below this counts as light: the training-day floor
+              What your gut is currently trained to absorb in long or race-specific sessions (runs are capped at 75 g/h); used when a
+              planned session has no <code>fuel</code> of its own. Build toward 90–110 g/h over the block (glucose:fructose mixes),
+              practising in training first.
+            </div>
+          </Field>
+          <Field label={`Light training day — ≤ ${fmt(getRtLightDayMaxKcal(profile))} kcal`}>
+            <ConfirmRange min={RT_LIGHT_DAY_MIN_KCAL} max={RT_LIGHT_DAY_MAX_KCAL} step="50" value={getRtLightDayMaxKcal(profile)} format={(v) => `≤ ${v} kcal`}
+              onCommit={(v) => setProfile((p) => ({ ...p, rtLightDayMaxKcal: parseFloat(v) }))} />
+            <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+              A training day whose predicted session calories are at or below this counts as light: the training-day floor
               still holds, but the trend's slow pull-down (when gaining faster than the goal) is let through instead of waiting for a rest day.
               Pre-load and race carb-load days never count as light.
             </div>
@@ -4000,7 +4252,7 @@ function TrainingLogView({ stravaData, intervalsData, kcalOverrides }) {
                   <td>{r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "—"}</td>
                   <td style={{ color: amber }}>
                     {r.override !== null
-                      ? <span title={`Overridden — device reported ${fmt(r.kcal)} kcal (used in IronMan mode)`}>{fmt(r.override)}*</span>
+                      ? <span title={`Overridden — device reported ${fmt(r.kcal)} kcal (used in Race Training Mode once its models are active)`}>{fmt(r.override)}*</span>
                       : r.kcal ? fmt(r.kcal) : "—"}
                   </td>
                   <td style={{ color: dim }}>{fmt(r.IF, 2)}</td>
@@ -6165,7 +6417,7 @@ function DashboardSyncBar({ onSync, running, finishedAt, sources, onOpenSetup })
   );
 }
 
-function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, ironmanStatus, imProjection, imProjectionError, imMissingCalibration }) {
+function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
   const wUnit = weightUnitLabel(units);
   const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
   const [visibleWeightSeries, setVisibleWeightSeries] = useState({ actual: true, rollingAvg: true, target: true });
@@ -6241,10 +6493,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
         </div>
       )}
 
-      {imMissingCalibration && (
-        <Banner kind="warning">IronMan mode is on but no calibration has been fitted yet — Setup → Goal → <b>Calibrate now</b>. Until then targets use the standard model.</Banner>
-      )}
-      {ironmanStatus && <IronmanPanel status={ironmanStatus} units={units} />}
+      {rtStatus && <RaceTrainingPanel status={rtStatus} units={units} calibrating={rtCalibrating} calError={rtCalError} onRecalibrate={onRtRecalibrate} />}
 
       {goalParams.sign !== 0 && (
         <div style={{ display: "flex", gap: 8, background: "rgba(79,209,217,0.08)", border: `1px solid ${cyan}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" }}>
@@ -6349,7 +6598,7 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
         </div>
       </div>
 
-      {(imProjection || imProjectionError) && <IronmanProjection projection={imProjection} error={imProjectionError} />}
+      {(rtProjection || rtProjectionError) && <RaceTrainingProjection projection={rtProjection} error={rtProjectionError} />}
 
       {hasWeight && (
         <div className="card" style={{ padding: "20px 20px 8px" }}>
@@ -6473,25 +6722,108 @@ function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorr
   );
 }
 
-// IronMan mode's dashboard block: under-fueling warnings, "behind today",
-// in-session fueling for upcoming planned sessions, and a recovery prompt
-// after key sessions.
-function IronmanPanel({ status, units }) {
-  const { today, trend, weightKg } = status;
+// "Z2–Z4, Z5"-style list of zone numbers.
+function rtZoneList(zones) {
+  const z = [...zones].sort((a, b) => a - b);
+  const parts = [];
+  for (let i = 0; i < z.length; i++) {
+    let j = i;
+    while (j + 1 < z.length && z[j + 1] === z[j] + 1) j++;
+    parts.push(j > i ? `Z${z[i]}–Z${z[j]}` : `Z${z[i]}`);
+    i = j;
+  }
+  return parts.join(", ");
+}
+
+// How far the personal models are from being used: the energy-balance
+// requirements (weigh-ins, span, food logging, precision) and which
+// activity type / HR zone cost cells are already accurate.
+function RtReadiness({ cal, compact }) {
+  const eb = cal.energyBalance || {};
+  const r = eb.readiness || { requirements: [], progress: 0 };
+  const sc = cal.sessionCost || {};
+  const readyTypes = ACTIVITY_TYPES.filter((t) => sc[t] && sc[t].readyZones && sc[t].readyZones.length);
+  const learningTypes = ACTIVITY_TYPES.filter((t) => sc[t] && sc[t].n > 0 && !(sc[t].readyZones || []).length);
+  const pct = Math.round((r.progress || 0) * 100);
+  return (
+    <div style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+      {!(cal.status && cal.status.active) && (
+        <>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+            <span style={{ flexShrink: 0 }}>NEAT / EPOC model</span>
+            <div style={{ flex: 1, height: 6, background: panel2, border: `1px solid ${line}`, borderRadius: 3, overflow: "hidden", minWidth: 80 }}>
+              <div style={{ width: `${pct}%`, height: "100%", background: pct >= 100 ? mint : amber }} />
+            </div>
+            <span style={{ fontFamily: mono, color: dim }}>{pct}%</span>
+          </div>
+          <div style={{ display: "grid", gap: 2, marginBottom: 8 }}>
+            {r.requirements.map((q) => (
+              <div key={q.key} style={{ display: "flex", gap: 8, color: q.ok ? dim : paper, fontSize: 12 }}>
+                <span style={{ color: q.ok ? mint : amber, width: 12 }}>{q.ok ? "✓" : "○"}</span>
+                <span>
+                  {q.key === "precision"
+                    ? <>Daily expenditure pinned to ±{q.have !== null && q.have !== undefined ? fmt(q.have) : "—"} kcal (needs ±{fmt(q.need)} or better)</>
+                    : q.key === "logging"
+                    ? <>{fmt(q.have)}% of days food-logged (needs {q.need}%)</>
+                    : <>{fmt(q.have)} {q.label} (needs {q.need})</>}
+                </span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      <div style={{ color: dim, fontSize: 12 }}>
+        Personal session costs in use:{" "}
+        {readyTypes.length
+          ? readyTypes.map((t) => <span key={t} style={{ color: paper }}>{t} {rtZoneList(sc[t].readyZones)}</span>).reduce((acc, el, i) => (i ? [...acc, " · ", el] : [el]), [])
+          : <span>none yet</span>}
+        {!compact && learningTypes.length > 0 && <> · still learning {learningTypes.map((t) => `${t} (${sc[t].n} session${sc[t].n === 1 ? "" : "s"}${sc[t].nWithHr < sc[t].n ? `, ${sc[t].nWithHr} with HR` : ""})`).join(", ")}</>}
+        . Other sessions use the standard estimate.
+      </div>
+    </div>
+  );
+}
+
+// Race Training Mode's dashboard block. Learning: progress toward the
+// personal models (the standard model is in use meanwhile). Active: the
+// under-fueling warnings, "still to eat today". Both: fueling minimums for
+// upcoming planned sessions by effort shape, and the recovery prompt.
+function RaceTrainingPanel({ status, units, calibrating, calError, onRecalibrate }) {
+  const { today, trend, weightKg, cal, active } = status;
   const wUnit = weightUnitLabel(units);
-  const fuelDays = status.upcoming.filter((r) => r.imSessionFuel && r.imSessionFuel.length);
+  const efforts = status.upcoming.flatMap((r) => (r.rtFueling || []).map((e, i) => ({ ...e, day: r, i })));
   const recover = status.recentKey;
   const behind = status.remainingKcal;
+  const eb = cal && cal.energyBalance;
+  const signed = (v) => `${v >= 0 ? "+" : "−"}${fmt(Math.abs(v))}`;
   return (
     <div className="card" style={{ padding: 20, borderColor: status.underfueled || status.weightFalling ? coral : line }}>
-      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, display: "flex", alignItems: "center", gap: 7 }}>
-        <Icon path={ICONS.flame} size={15} color={gold} /> IronMan mode
+      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+        <Icon path={ICONS.flame} size={15} color={gold} /> Race Training Mode
+        <span style={{ fontFamily: mono, fontSize: 10.5, fontWeight: 600, padding: "2px 7px", borderRadius: 3, border: `1px solid ${active ? mint : amber}`, color: active ? mint : amber }}>
+          {active ? "PERSONALIZED" : cal ? "LEARNING · STANDARD MODEL" : "FITTING…"}
+        </span>
+        <span style={{ flex: 1 }} />
+        <button className="btn-ghost" onClick={onRecalibrate} disabled={calibrating} style={{ padding: "4px 10px", fontSize: 11.5, fontFamily: "inherit", fontWeight: 500 }}>
+          {calibrating ? "Re-fitting…" : "Re-fit now"}
+        </button>
       </div>
-      {(status.underfueled || status.weightFalling) && (
+      {calError && <Banner kind="error">{calError}</Banner>}
+      {!cal && !calError && <div style={{ fontSize: 12.5, color: dim }}>Fitting your personal models from your logged training, food and weigh-ins…</div>}
+      {cal && !active && (
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 12.5, color: dim, marginBottom: 10 }}>
+            Targets use the app's standard model until your personal NEAT / EPOC model is accurate enough; it switches over by
+            itself the first time it is. Keep logging food and weighing in.
+          </div>
+          <RtReadiness cal={cal} />
+        </div>
+      )}
+      {active && (status.underfueled || status.weightFalling) && (
         <div style={{ display: "grid", gap: 8, marginBottom: 14 }}>
           {status.underfueled && (
             <Banner kind="error">
-              <b>Under-fueling:</b> last {status.nDays} days averaged {fmt(status.avgIntake)} kcal vs {fmt(status.avgDemand)} calibrated
+              <b>Under-fueling:</b> last {status.nDays} days averaged {fmt(status.avgIntake)} kcal vs {fmt(status.avgDemand)} personalized
               demand — <b>{fmt(-status.rollingGap)} kcal/day short</b>. Sustained, this is what costs sleep and recovery; close the gap
               before adding training.
             </Banner>
@@ -6499,60 +6831,92 @@ function IronmanPanel({ status, units }) {
           {status.weightFalling && (
             <Banner kind="error">
               <b>Weight trending down</b> {fmt(Math.abs(status.trend.pctPerWeek), 2)}%/wk ({fmt(kgToDisplay(status.trend.slopeKgPerWeek, units), 2)} {wUnit}/wk,
-              smoothed) — faster than the {IM_WEIGHT_DROP_PCT_PER_WEEK}%/wk guard during the build.
+              smoothed) — faster than the {RT_WEIGHT_DROP_PCT_PER_WEEK}%/wk guard during a build.
             </Banner>
           )}
         </div>
       )}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 }}>
-        <StatCard label="Still to eat today" value={behind !== null ? `${fmt(Math.max(0, behind))} kcal` : "—"} color={behind !== null && behind > 0 ? amber : mint} />
-        <StatCard label="Carbs / protein left" value={status.remainingCarbG !== null ? `${fmt(Math.max(0, status.remainingCarbG))} / ${fmt(Math.max(0, status.remainingProteinG || 0))} g` : "—"} color={mint} />
-        <StatCard label="7-day vs demand" value={status.rollingGap !== null ? `${status.rollingGap >= 0 ? "+" : ""}${fmt(status.rollingGap)} kcal/d` : "—"} color={status.underfueled ? coral : status.rollingGap !== null && status.rollingGap < 0 ? amber : mint} />
-        <StatCard label="Weight trend" value={trend ? `${trend.slopeKgPerWeek >= 0 ? "+" : ""}${fmt(kgToDisplay(trend.slopeKgPerWeek, units), 2)} ${wUnit}/wk` : "—"} color={status.weightFalling ? coral : dim} />
-      </div>
-      {today && (
-        <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono }}>
-          Today: target {fmt(today.target)} kcal · carbs {fmt(today.carbTargetG)} g ({fmt(today.imCarbGPerKg, 1)} g/kg day-load){today.imFloorApplied
-            ? ` · training-day floor applied (goal ${today.imGoalKcal >= 0 ? "+" : "−"}${fmt(Math.abs(today.imGoalKcal))} + trend ${today.imTrendKcal >= 0 ? "+" : "−"}${fmt(Math.abs(today.imTrendKcal))} kcal would land below demand, so the goal doesn't change today${today.imLightTrainingDay && today.imTrendKcal < 0 ? "; light day, so the trend's deficit still applies" : ""})`
-            : ""}
-        </div>
+      {active && (
+        <>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 }}>
+            <StatCard label="Still to eat today" value={behind !== null ? `${fmt(Math.max(0, behind))} kcal` : "—"} color={behind !== null && behind > 0 ? amber : mint} />
+            <StatCard label="Carbs / protein left" value={status.remainingCarbG !== null ? `${fmt(Math.max(0, status.remainingCarbG))} / ${fmt(Math.max(0, status.remainingProteinG || 0))} g` : "—"} color={mint} />
+            <StatCard label="7-day vs demand" value={status.rollingGap !== null ? `${status.rollingGap >= 0 ? "+" : ""}${fmt(status.rollingGap)} kcal/d` : "—"} color={status.underfueled ? coral : status.rollingGap !== null && status.rollingGap < 0 ? amber : mint} />
+            <StatCard label="Weight trend" value={trend ? `${trend.slopeKgPerWeek >= 0 ? "+" : ""}${fmt(kgToDisplay(trend.slopeKgPerWeek, units), 2)} ${wUnit}/wk` : "—"} color={status.weightFalling ? coral : dim} />
+          </div>
+          <div style={{ marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono, lineHeight: 1.6 }}>
+            {eb && <div>Personal since {cal.status.activeSince || "—"}: NEAT {fmt(eb.neat, 2)}× BMR ({signed(eb.neatKcalPerDay || 0)} kcal/day) · EPOC {fmt(eb.epocPct, 1)}% of session kcal · maintenance {fmt(eb.meanDailyExpenditure)} ± {fmt(eb.meanDailyExpenditureSd)} kcal/day</div>}
+            {today && (
+              <div>
+                Today: target {fmt(today.target)} kcal · carbs {fmt(today.carbTargetG)} g ({fmt(today.rtCarbGPerKg, 1)} g/kg day-load){today.rtFloorApplied
+                  ? ` · training-day floor applied (goal ${today.rtGoalKcal >= 0 ? "+" : "−"}${fmt(Math.abs(today.rtGoalKcal))} + trend ${today.rtTrendKcal >= 0 ? "+" : "−"}${fmt(Math.abs(today.rtTrendKcal))} kcal would land below demand, so the goal doesn't change today${today.rtLightTrainingDay && today.rtTrendKcal < 0 ? "; light day, so the trend's deficit still applies" : ""})`
+                  : ""}
+              </div>
+            )}
+          </div>
+          <div style={{ marginTop: 10 }}><RtReadiness cal={cal} compact /></div>
+        </>
       )}
       {recover.length > 0 && weightKg && (
         <div style={{ marginTop: 14, fontSize: 12.5, lineHeight: 1.6 }}>
-          <b>Recovery</b> after {recover.map((r) => r.imKeySessions.map((s) => s.notes || s.activityType).join(", ")).join("; ")}:
+          <b>Recovery</b> after {recover.map((r) => r.rtKeySessions.map((s) => s.notes || s.activityType).join(", ")).join("; ")}:
           within ~1h aim for <b>{fmt(weightKg * 1.0)}–{fmt(weightKg * 1.2)} g carb</b> + <b>~{fmt(weightKg * 0.3)} g protein</b> (1.0–1.2 g/kg + 0.3 g/kg).
         </div>
       )}
-      {fuelDays.length > 0 && (
+      {efforts.length > 0 && (
         <div style={{ marginTop: 14 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>In-session fueling (planned ≥{IM_FUEL_MIN_SESSION_MIN} min)</div>
-          <table className="data">
-            <thead><tr><th>Day</th><th>Session</th><th>Carb g/h</th><th>Fluid ml/h</th><th>Sodium mg/h</th><th>Total carb</th></tr></thead>
-            <tbody>
-              {fuelDays.flatMap((r) => r.imSessionFuel.map(({ session, fuel }, i) => (
-                <tr key={`${r.date}-${i}`}>
-                  <td>{r.label}</td>
-                  <td style={{ textAlign: "left" }}>{session.activityType} {fmt(session.durationMin)}′ Z{session.zone}{session.notes ? ` — ${session.notes}` : ""}</td>
-                  <td>{fmt(fuel.carbGPerH)}{fuel.fromPlan ? "" : "*"}</td>
-                  <td>{fmt(fuel.fluidMlPerH)}</td>
-                  <td>{fmt(fuel.sodiumMgPerH)}</td>
-                  <td>{fmt(fuel.totalCarbG)} g</td>
-                </tr>
-              )))}
-            </tbody>
-          </table>
-          <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>* default by duration/intensity (no <code>fuel</code> on the planned session). Fluid/sodium: adjust to heat and sweat rate.</div>
+          <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>Session fueling minimums</div>
+          <div style={{ overflowX: "auto" }}>
+            <table className="data">
+              <thead><tr><th>Day</th><th>Session</th><th>Shape</th><th>Cost</th><th>Carb burn</th><th>Before</th><th>During</th><th>After</th></tr></thead>
+              <tbody>
+                {efforts.map((e) => (
+                  <tr key={`${e.day.date}-${e.i}`}>
+                    <td>{e.day.label}</td>
+                    <td style={{ textAlign: "left" }}>
+                      {e.legs.map((l, j) => (
+                        <div key={j}>{j > 0 ? "↳ " : ""}{l.session.activityType} {fmt(l.session.durationMin)}′ Z{l.session.zone}{l.session.notes ? ` — ${l.session.notes}` : ""}</div>
+                      ))}
+                    </td>
+                    <td style={{ textAlign: "left" }} title={e.note}>{e.brick ? "Brick · " : ""}{e.label}</td>
+                    <td title={e.personalized ? "Your personal kcal/h for this sport and HR zone" : "Standard estimate (personal model for this sport/zone not accurate yet)"}>
+                      {fmt(e.kcal)}{e.personalized ? "" : "*"}
+                    </td>
+                    <td>{e.carbBurnGPerH > 0 ? `~${fmt(e.carbBurnGPerH)} g/h` : "—"}</td>
+                    <td style={{ textAlign: "left" }}>{e.preCarbG ? `${fmt(e.preCarbG[0])}–${fmt(e.preCarbG[1])} g carb, 1–4 h before` : "—"}</td>
+                    <td style={{ textAlign: "left" }}>
+                      {e.legs.some((l) => l.fuel)
+                        ? e.legs.filter((l) => l.fuel).map((l, j) => (
+                          <div key={j}>
+                            {e.brick ? `${l.session.activityType}: ` : ""}≥{fmt(l.fuel.carbGPerH)} g/h carb · {fmt(l.fuel.fluidMlPerH)} ml · {fmt(l.fuel.sodiumMgPerH)} mg Na
+                            {l.fuel.fromPlan ? " (plan)" : ""}
+                          </div>
+                        ))
+                        : "—"}
+                    </td>
+                    <td style={{ textAlign: "left" }}>{e.postCarbG ? `${fmt(e.postCarbG)} g carb + ${fmt(e.postProteinG)} g protein within 1 h` : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ fontSize: 11, color: dim, marginTop: 4 }}>
+            Minimums for the session's effort shape (bricks count as one continuous effort); long-session carbs rise to your gut ceiling
+            in Setup → Goal. * standard cost estimate — your personal model for that sport and zone isn't accurate yet.
+            Carb burn: session kcal/h × the zone's typical carbohydrate share. Fluid/sodium: adjust to heat and sweat rate.
+          </div>
         </div>
       )}
     </div>
   );
 }
 
-// Whole-plan weekly projection (GET /api/ironman/projection): calibrated
-// kcal and carb demand per week through race day. Weeks follow the live
-// training schedule; weeks past its last session fall back to a plan file
-// in schedule_sources/ (w.source = that file's name) and are shown dimmed.
-function IronmanProjection({ projection, error }) {
+// Whole-plan weekly projection (GET /api/race-training/projection): kcal and
+// carb demand per week through race day — personalized where the models are
+// accurate, the standard model elsewhere. Weeks follow the live training
+// schedule; weeks past its last session fall back to a plan file in
+// schedule_sources/ (w.source = that file's name) and are shown dimmed.
+function RaceTrainingProjection({ projection, error }) {
   const weeks = (projection && projection.weeks) || [];
   if (!weeks.length) {
     return <div className="card" style={{ padding: 20, fontSize: 12.5, color: dim }}>Plan projection: {error || "no scheduled sessions or plan weeks to project."}</div>;
@@ -6564,12 +6928,17 @@ function IronmanProjection({ projection, error }) {
   const isFallback = (w) => w.source && w.source !== "schedule";
   return (
     <div className="card" style={{ padding: "20px 20px 12px" }}>
-      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" }}>Plan projection — calibrated demand per week</div>
+      <div style={{ fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" }}>
+        Plan projection — {projection.active ? "personalized" : "standard model"} demand per week
+      </div>
       <div style={{ fontSize: 11.5, color: dim, marginBottom: 12, padding: "0 4px" }}>
         Mean kcal/day (bars) and carbs g/kg/day (line) for each week of your training schedule
         {projection.liveThrough ? ` (through the week of ${projection.liveThrough})` : " (nothing scheduled yet)"}
         {fallback.length > 0 && <>; later weeks come from the plan file{fallback.length > 1 ? "s" : ""} {fallback.join(", ")} and are shown dimmed</>}.
-        Race days and the days of this week already gone are left out of the averages. Weekly figures use today's weight ({fmt(projection.weightKg, 1)} kg).
+        {projection.active
+          ? " Uses your personal NEAT / EPOC, and personal session costs wherever they're accurate (the Personal column)."
+          : " Your personal NEAT / EPOC model is still learning, so this uses the standard model, with personal session costs where they're already accurate."}
+        {" "}Race days and the days of this week already gone are left out of the averages. Weekly figures use today's weight ({fmt(projection.weightKg, 1)} kg).
       </div>
       <div style={{ overflowX: "auto", overflowY: "hidden", maxWidth: "100%" }}>
         <ComposedChart width={width} height={240} data={data} margin={{ top: 4, right: 12, left: -6, bottom: 0 }}>
@@ -6587,7 +6956,7 @@ function IronmanProjection({ projection, error }) {
       </div>
       <div style={{ maxHeight: 320, overflow: "auto", marginTop: 12 }}>
         <table className="data">
-          <thead><tr><th>Week</th><th>Phase</th><th>From</th><th>Hours</th><th>Demand kcal/d</th><th>Target kcal/d</th><th>Peak day</th><th>Carbs g/d</th><th>g/kg</th><th>Fat g/d</th></tr></thead>
+          <thead><tr><th>Week</th><th>Phase</th><th>From</th><th>Hours</th><th>Personal</th><th>Demand kcal/d</th><th>Target kcal/d</th><th>Peak day</th><th>Carbs g/d</th><th>g/kg</th><th>Fat g/d</th></tr></thead>
           <tbody>
             {weeks.map((w) => (
               <tr key={w.weekStart} style={isFallback(w) ? { opacity: 0.55 } : undefined}>
@@ -6595,6 +6964,7 @@ function IronmanProjection({ projection, error }) {
                 <td style={{ color: dim }}>{w.phase}</td>
                 <td style={{ color: dim }}>{isFallback(w) ? w.source : "schedule"}</td>
                 <td>{fmt(w.plannedHours, 1)}</td>
+                <td style={{ color: dim }} title="Share of planned minutes costed with your personal kcal/h">{w.personalizedSessionShare !== null && w.personalizedSessionShare !== undefined ? `${fmt(w.personalizedSessionShare * 100)}%` : "—"}</td>
                 <td style={{ color: dim }}>{fmt(w.demandKcalPerDay)}</td>
                 <td style={{ color: cyan, fontWeight: 600 }}>{fmt(w.targetKcalPerDay)}</td>
                 <td style={{ color: w.peakDayDemandKcal > 6500 ? coral : dim }}>{fmt(w.peakDayDemandKcal)}</td>
@@ -6754,9 +7124,9 @@ function TargetStackTooltip(props) {
   const nonZero = (v) => Math.abs(v || 0) >= 0.5;
   const demandParts = [
     ["BMR", s.bmr, true],
-    [s.im ? "NEAT (calibrated)" : "NEAT", s.neat, false],
+    [s.rt ? "NEAT (personal)" : "NEAT", s.neat, false],
     ["Training", s.exercise, false],
-    [s.im ? "Activity scale" : "EPOC", s.epoc, false],
+    [s.rt ? "EPOC (personal)" : "EPOC", s.epoc, false],
     ["Fatigue buffer", s.fatigue, false],
   ];
   const targetParts = [
@@ -6764,7 +7134,7 @@ function TargetStackTooltip(props) {
     ["Trend calibration", s.calibration],
     ["Pre-load repayment", s.repaid],
     ["Pre-load borrow", s.borrowed],
-    ["Under-fueling floor", s.imFloor],
+    ["Under-fueling floor", s.rtFloor],
     ["Macro floor", s.macroFloor],
   ];
   const rowStyle = { display: "flex", justifyContent: "space-between", gap: 16 };

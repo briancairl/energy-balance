@@ -16,7 +16,7 @@ The idea (energy balance, no model of NEAT needed):
                     = BMR + TEF + NEAT + EPOC + everything else (+ logging bias)
 
 The weight change comes from a local-linear-trend Kalman smoother over the
-weigh-ins (ironman_calibrate.weight_trend), so day-to-day water/glycogen
+weigh-ins (race_training.weight_trend), so day-to-day water/glycogen
 noise mostly cancels; windows are >= 14 days for the same reason.
 
 Outputs:
@@ -32,7 +32,7 @@ Outputs:
   expenditure moves with training load (slope per 100 kcal/day of
   training). Positive = EPOC / recovery cost the app might be missing;
   negative = NEAT compensation (moving less on big weeks).
-- split: the Kalman grid fit (ironman_calibrate.fit_energy_balance) with a
+- split: the Kalman grid fit (race_training.fit_energy_balance) with a
   WIDE prior, i.e. expenditure = a x BMR + b x exercise kcal, mostly data-
   driven. Only meaningful when training load varied enough (see `identified`).
 
@@ -49,7 +49,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ironman_calibrate as ic  # noqa: E402
+import race_training as ic  # noqa: E402
 
 KCAL_PER_KG = ic.KCAL_PER_KG
 TEF_FRACTION = 0.10
@@ -117,7 +117,7 @@ def _act_date(a):
 
 def build_days(store, start, end, trend_by_date):
     """One row per day: logged intake, exercise kcal exactly as the app's
-    non-IronMan path counts it (Strava > intervals.icu fallback), the app's
+    standard (non-Race-Training) path counts it (Strava > intervals.icu fallback), the app's
     EPOC and fatigue-buffer kcal, BMR at the smoothed weight, and whether
     the day's training data is actually known (synced) or a gap."""
     p = store.get("profile") or {}
@@ -384,7 +384,7 @@ def run_audit(store, days=56, today=None):
         "split": split,
         "assumptions": {"kcalPerKg": KCAL_PER_KG, "tefFraction": TEF_FRACTION, "windowDays": WINDOW_DAYS},
         "notes": notes,
-        "ironmanMode": bool(profile.get("ironmanMode")),
+        "raceTrainingMode": ic.mode_enabled(profile),
     }
 
 

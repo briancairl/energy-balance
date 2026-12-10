@@ -6,7 +6,7 @@ import random
 import unittest
 
 import expenditure_audit as ea
-import ironman_calibrate as ic
+import race_training as ic
 
 TODAY = dt.date(2026, 6, 30)
 

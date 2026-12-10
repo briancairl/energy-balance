@@ -2506,7 +2506,7 @@
     return /* @__PURE__ */ React.createElement(PanelList, { storageKey: "setup", panels, placeholder: "Search setup (strava, protein, calendar\u2026)" });
   }
   const CAL_WEEK_CHOICES = [4, 8, 12, 16, 26, 52];
-  const GCAL_NEW_CALENDAR_NAME = "Training (Energy Balance)";
+  const GCAL_NEW_CALENDAR_NAME = "Training (Fourth Discipline)";
   function browserTimeZone() {
     try {
       return Intl.DateTimeFormat().resolvedOptions().timeZone || null;

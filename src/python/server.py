@@ -109,7 +109,7 @@ MacrosFirst (optional):
 
 Calendar export (optional, Setup -> Calendar export):
   Planned sessions and races go to Google Calendar through its API (a
-  dedicated "Training (Energy Balance)" calendar by default), or to any
+  dedicated "Training (Fourth Discipline)" calendar by default), or to any
   calendar app as an .ics download / subscription feed. Sessions with a
   start time become timed events; ones without (the default) all-day events.
   Google: create an OAuth client ("Web application", redirect URI

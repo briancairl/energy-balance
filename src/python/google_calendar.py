@@ -30,7 +30,7 @@ API = "https://www.googleapis.com/calendar/v3"
 # Full calendar scope: needed to list calendars, create the dedicated
 # training calendar, and write events to whichever calendar is picked.
 SCOPES = "https://www.googleapis.com/auth/calendar openid email"
-DEFAULT_CALENDAR_NAME = "Training (Energy Balance)"
+DEFAULT_CALENDAR_NAME = "Training (Fourth Discipline)"
 
 
 class GoogleApiError(Exception):
@@ -143,7 +143,7 @@ class Client:
                 return items
 
     def create_calendar(self, summary, time_zone):
-        body = {"summary": summary, "description": "Planned workouts exported from Energy Balance."}
+        body = {"summary": summary, "description": "Planned workouts exported from Fourth Discipline."}
         if time_zone:
             body["timeZone"] = time_zone
         return self.request("POST", "/calendars", body=body)

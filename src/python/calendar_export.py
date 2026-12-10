@@ -35,6 +35,9 @@ import hashlib
 import json
 import re
 
+# Kept from the app's old name on purpose: it is in every exported event's UID
+# and Google private property, so changing it would duplicate events already
+# exported instead of replacing them.
 APP_TAG = "energy-balance"
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
@@ -217,7 +220,7 @@ def event_from_occurrence(o):
     elif not o["startTime"]:
         lines.append("Start time not specified.")
     lines.append("")
-    lines.append("From Energy Balance. Changes made here are overwritten on the next export; edit the schedule in the app instead.")
+    lines.append("From Fourth Discipline. Changes made here are overwritten on the next export; edit the schedule in the app instead.")
     timed = bool(o["startTime"]) and o["durationMin"] > 0
     return {
         "key": o["key"],
@@ -273,7 +276,7 @@ def ics_uid(key):
     return re.sub(r"[^A-Za-z0-9@._-]", "-", key) + "." + APP_TAG
 
 
-def to_ics(events, calendar_name="Training (Energy Balance)", now=None):
+def to_ics(events, calendar_name="Training (Fourth Discipline)", now=None):
     now = now or dt.datetime.now(dt.timezone.utc)
     stamp = now.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     # Monotonic per export, so clients that compare SEQUENCE take the update.
@@ -281,7 +284,7 @@ def to_ics(events, calendar_name="Training (Energy Balance)", now=None):
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//Energy Balance//Training schedule//EN",
+        "PRODID:-//Fourth Discipline//Training schedule//EN",
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         f"X-WR-CALNAME:{_ics_escape(calendar_name)}",

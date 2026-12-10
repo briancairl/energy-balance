@@ -184,7 +184,7 @@ src/js/app.js` confirms the compiled output is valid JS.
   the saved UTC offset — same reason as `macrosfirst_local_today`.
 - **Google**: OAuth via `/gcal/login` → `/gcal/callback`, localhost-only like Strava (Google allows plain-http redirect
   URIs only on localhost). Scope `calendar`. Tokens in `secrets/google_tokens.json`. By default a dedicated calendar
-  "Training (Energy Balance)" is created on first export; any writable calendar can be picked instead. **Export =
+  "Training (Fourth Discipline)" is created on first export; any writable calendar can be picked instead. **Export =
   replace within the window**: events tagged with private extended property `ebApp=energy-balance` are listed and
   diffed by `ebKey` (`<entry id>@<date>`) / `ebHash` → insert / update in place / delete; untagged events are never
   touched, and tagged ones outside the window are left alone (history). Optional auto-sync (`autoSync`): debounced

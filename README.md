@@ -1,9 +1,13 @@
+<p align="center">
+  <img src="assets/logo-master.svg" alt="Fourth Discipline logo: three teal bars and an amber bar, leaning forward" width="128" height="128">
+</p>
+
 # Fourth Discipline
 Small locally hosted app for endurance training: plan and schedule sessions,
 estimate what they cost, and set the nutrition targets to fuel them. Swim, bike,
 run, and the fourth discipline: fuel.
 
-The app was previously called *Energy Balance*. The repository, Docker
+The app was previously called *Energy Balance*. The Docker
 image/compose/volume names (`energy-balance`, `energy-balance-data`) and the
 systemd units (`energy-balance.service`, `energy-balance-update.*`) keep the old
 name on purpose, so existing installs and their data carry over untouched.

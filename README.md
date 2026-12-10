@@ -103,13 +103,35 @@ container restarts on boot as long as the Docker daemon is enabled at boot. The
 in-app Update button is turned off on a remote install; update it with
 `deploy.sh` from here.
 
+## Calendar export
+
+Planned sessions and races can go to **Google Calendar** (Setup → Calendar
+export, or Schedule → Export to calendar). Each export replaces the app's own
+events in the window (a week back to N weeks ahead) with the current
+schedule, and can keep running automatically after every schedule change.
+Sessions with a start time become timed events; ones without (start time
+"not specified", the default) become all-day events. A session can also be
+set to start right after another one (a brick); its time follows along when
+the first session moves or changes length.
+
+One-time Google setup: in the Google Cloud console create a project, enable
+the Google Calendar API, set up the OAuth consent screen (External, add
+yourself as a test user) and create an OAuth client ID of type *Web
+application* with the redirect URI `http://localhost:8081/gcal/callback` (your
+port). Put the ID and secret in `configs/config.json` as `google_client_id` /
+`google_client_secret`, restart, and click **Connect Google Calendar** from
+`http://localhost:<port>/` on the machine running the server.
+
+Other calendar apps (Apple Calendar, Outlook, Thunderbird…) get an `.ics`
+download or a subscription link from the same card.
+
 ## Project layout
 
 ```
 assets/       Icons, logo, PWA manifest image
 configs/      config.json, manifest.json, schedule_sources/, Tailscale cert/key
 caches/       Strava/intervals.icu response caches
-secrets/      app_store.json (data store), tokens.json — gitignored, never committed
+secrets/      app_store.json (data store), tokens.json, google_tokens.json — gitignored, never committed
 src/js/       Frontend source (app-source.jsx) and compiled output (app.js)
 src/python/   Backend: server.py and its helper scripts
 deploy/       deploy.sh (push to a remote over ssh) and its helpers

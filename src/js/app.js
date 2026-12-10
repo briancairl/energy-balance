@@ -298,11 +298,11 @@
     return Math.min(1, Math.max(0, (avgIF - 0.5) / (1.3 - 0.5)));
   }
   const ZONES = [
-    { n: 1, label: "Zone 1 \xB7 Recovery", hrPct: "<50% HRmax", met: 4, if: 0.55 },
-    { n: 2, label: "Zone 2 \xB7 Aerobic", hrPct: "50\u201363% HRmax", met: 7, if: 0.65 },
-    { n: 3, label: "Zone 3 \xB7 Tempo", hrPct: "64\u201376% HRmax", met: 9, if: 0.75 },
-    { n: 4, label: "Zone 4 \xB7 Threshold", hrPct: "77\u201393% HRmax", met: 11.5, if: 0.85 },
-    { n: 5, label: "Zone 5 \xB7 VO2max", hrPct: "93%+ HRmax", met: 14, if: 0.95 }
+    { n: 1, label: "Zone 1 \xB7 Recovery", hrPct: "<60% HRmax", met: 4, if: 0.55 },
+    { n: 2, label: "Zone 2 \xB7 Aerobic", hrPct: "60\u201370% HRmax", met: 7, if: 0.65 },
+    { n: 3, label: "Zone 3 \xB7 Tempo", hrPct: "70\u201380% HRmax", met: 9, if: 0.75 },
+    { n: 4, label: "Zone 4 \xB7 Threshold", hrPct: "80\u201390% HRmax", met: 11.5, if: 0.85 },
+    { n: 5, label: "Zone 5 \xB7 VO2max", hrPct: "90%+ HRmax", met: 14, if: 0.95 }
   ];
   const ACTIVITY_TYPES = ["Run", "Ride", "Swim", "Strength", "Other"];
   function normalizeActivityType(t) {
@@ -496,6 +496,7 @@
       if (o.entry.key === true) e.key = true;
       e.linkId = sessionLinkId(o.entry);
       if (o.entry.followsId) e.followsId = o.entry.followsId;
+      if (o.entry.stackOnActuals === true) e.stackOnActuals = true;
     }
     return e;
   }
@@ -590,6 +591,7 @@
       };
       if (entry.startTime) e.startTime = entry.startTime;
       if (entry.followsId) e.followsId = entry.followsId;
+      if (entry.stackOnActuals === true) e.stackOnActuals = true;
       if (entry.sourceActivity) e.sourceActivity = entry.sourceActivity;
       out.push(e);
     }
@@ -844,41 +846,85 @@
     const pct = fmt(status.pct, 1);
     return status.suggestMaintain ? `Averaging ${avg} ${u} (7-day) \u2014 ${pct}% ${status.direction} your ${target} ${u} target. Consider switching to Maintain.` : `Averaging ${avg} ${u} (7-day) \u2014 ${pct}% ${status.direction} your ${target} ${u} target weight.`;
   }
-  const IM_DISC = { Ride: "Ride", Run: "Run", Swim: "Swim", Strength: "Strength" };
-  const IM_CARB_LOAD_ANCHORS = [[0, 5], [600, 6], [1200, 7.5], [2e3, 9], [2800, 10.5], [4e3, 12]];
-  const IM_UNDERFUEL_KCAL = 300;
-  const IM_WEIGHT_DROP_PCT_PER_WEEK = 0.3;
-  const IM_FUEL_MIN_SESSION_MIN = 75;
-  const IM_DEFAULT_GUT_CARB_G_PER_H = 90;
-  const IM_LIGHT_DAY_DEFAULT_KCAL = 500;
-  const IM_LIGHT_DAY_MIN_KCAL = 100;
-  const IM_LIGHT_DAY_MAX_KCAL = 2e3;
-  function getImLightDayMaxKcal(profile) {
-    const v = parseFloat(profile.imLightDayMaxKcal);
-    return isNaN(v) ? IM_LIGHT_DAY_DEFAULT_KCAL : Math.min(IM_LIGHT_DAY_MAX_KCAL, Math.max(IM_LIGHT_DAY_MIN_KCAL, v));
+  const RT_CAL_VERSION = 2;
+  const RT_CARB_LOAD_ANCHORS = [[0, 5], [600, 6], [1200, 7.5], [2e3, 9], [2800, 10.5], [4e3, 12]];
+  const RT_UNDERFUEL_KCAL = 300;
+  const RT_WEIGHT_DROP_PCT_PER_WEEK = 0.3;
+  const RT_DEFAULT_GUT_CARB_G_PER_H = 90;
+  const RT_LIGHT_DAY_DEFAULT_KCAL = 500;
+  const RT_LIGHT_DAY_MIN_KCAL = 100;
+  const RT_LIGHT_DAY_MAX_KCAL = 2e3;
+  function getRtLightDayMaxKcal(profile) {
+    const v = parseFloat(profile.rtLightDayMaxKcal);
+    return isNaN(v) ? RT_LIGHT_DAY_DEFAULT_KCAL : Math.min(RT_LIGHT_DAY_MAX_KCAL, Math.max(RT_LIGHT_DAY_MIN_KCAL, v));
   }
-  function imCalibrationReady(profile, cal) {
-    return !!(profile.ironmanMode && cal && cal.energyBalance && cal.sessionCost && parseFloat(cal.energyBalance.neat) > 0 && parseFloat(cal.energyBalance.activityScale) > 0);
+  function getRtGutCarbGPerH(profile) {
+    return Math.min(120, Math.max(40, parseFloat(profile.rtGutCarbGPerH) || RT_DEFAULT_GUT_CARB_G_PER_H));
   }
-  function imGoalFloorSummary(rows) {
-    const training = rows.filter((r) => r.imMode && r.imFloorKcal > 0);
-    const floored = training.filter((r) => r.imFloorApplied);
+  function migrateIronmanProfile(p) {
+    if (!p) return p;
+    const out = { ...p };
+    if (out.raceTrainingMode === void 0 && out.ironmanMode !== void 0) out.raceTrainingMode = !!out.ironmanMode;
+    if (out.rtGutCarbGPerH === void 0 && out.imGutCarbGPerH !== void 0) out.rtGutCarbGPerH = out.imGutCarbGPerH;
+    if (out.rtLightDayMaxKcal === void 0 && out.imLightDayMaxKcal !== void 0) out.rtLightDayMaxKcal = out.imLightDayMaxKcal;
+    delete out.ironmanMode;
+    delete out.imGutCarbGPerH;
+    delete out.imLightDayMaxKcal;
+    return out;
+  }
+  function rtModel(profile, cal) {
+    if (!profile.raceTrainingMode) return null;
+    const ok = !!(cal && cal.version === RT_CAL_VERSION && cal.sessionCost && cal.energyBalance);
+    const eb = ok ? cal.energyBalance : null;
+    const active = !!(ok && cal.status && cal.status.active && parseFloat(eb.neat) > 0 && parseFloat(eb.activityScale) > 0);
+    return { cal: ok ? cal : null, active, neat: active ? parseFloat(eb.neat) : null, scale: active ? parseFloat(eb.activityScale) : null };
+  }
+  function rtCell(rt, activityType, zone) {
+    if (!rt || !rt.cal) return null;
+    const d = rt.cal.sessionCost[normalizeActivityType(activityType)];
+    if (!d) return null;
+    const z = Math.min(5, Math.max(1, parseInt(zone, 10) || 2));
+    const c = (d.zones || {})[z];
+    const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
+    return c && rate > 0 ? { rate, ready: !!c.ready, relSe: c.relSe, reason: c.reason } : null;
+  }
+  function rtPlannedSessionKcal(rt, session, durationMin) {
+    const src = session.sourceActivity;
+    if (src && src.durationMin > 0 && src.kcal > 0) return null;
+    const c = rtCell(rt, session.activityType, session.zone);
+    return c && c.ready ? c.rate * (durationMin / 60) : null;
+  }
+  function plannedSessionCost(session, durationMin, weightKg, matchedRates, rt) {
+    const personal = rt ? rtPlannedSessionKcal(rt, session, durationMin) : null;
+    return personal !== null ? { kcal: personal, personalized: true } : { kcal: estimatePlannedKcal(session, durationMin, weightKg, matchedRates), personalized: false };
+  }
+  function zoneBurnRates(activityType, weightKg, matchedRates, rt) {
+    return ZONES.map((z) => {
+      const s = { activityType, zone: z.n };
+      const c = rtCell(rt, activityType, z.n);
+      const { kcal, personalized } = plannedSessionCost(s, 60, weightKg, matchedRates, rt);
+      return { zone: z.n, rate: kcal, personalized, cell: c };
+    });
+  }
+  function rtGoalFloorSummary(rows) {
+    const training = rows.filter((r) => r.rtMode && r.rtFloorKcal > 0);
+    const floored = training.filter((r) => r.rtFloorApplied);
     if (!floored.length) return null;
     const first = floored[0];
     return {
       trainingDays: training.length,
       flooredDays: floored.length,
-      restDays: rows.filter((r) => r.imMode && !(r.imFloorKcal > 0)).length,
-      goalKcal: first.imGoalKcal,
-      trendKcal: first.imTrendKcal,
-      goalSign: first.imGoalSign,
-      netKcal: first.imGoalKcal + first.imTrendKcal,
+      restDays: rows.filter((r) => r.rtMode && !(r.rtFloorKcal > 0)).length,
+      goalKcal: first.rtGoalKcal,
+      trendKcal: first.rtTrendKcal,
+      goalSign: first.rtGoalSign,
+      netKcal: first.rtGoalKcal + first.rtTrendKcal,
       repaidKcal: first.repaidKcal || 0,
       date: first.date,
       label: first.label
     };
   }
-  function imInterp(anchors, x) {
+  function rtInterp(anchors, x) {
     if (x <= anchors[0][0]) return anchors[0][1];
     for (let i = 1; i < anchors.length; i++) {
       const [x0, y0] = anchors[i - 1], [x1, y1] = anchors[i];
@@ -886,51 +932,107 @@
     }
     return anchors[anchors.length - 1][1];
   }
-  function imCarbGPerKgForLoad(sessionKcal) {
-    return imInterp(IM_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
+  function rtCarbGPerKgForLoad(sessionKcal) {
+    return rtInterp(RT_CARB_LOAD_ANCHORS, Math.max(0, sessionKcal || 0));
   }
-  function imPlannedSessionKcal(cal, session, durationMin) {
-    const src = session.sourceActivity;
-    if (src && src.durationMin > 0 && src.kcal > 0) return src.kcal / src.durationMin * durationMin;
-    const disc = IM_DISC[session.activityType];
-    const d = disc && cal.sessionCost[disc];
-    if (!d) return null;
-    const z = Math.min(5, Math.max(1, parseInt(session.zone, 10) || 2));
-    const rate = parseFloat((d.kcalPerHourByZone || {})[z]);
-    return rate > 0 ? rate * (durationMin / 60) : null;
-  }
-  function imStravaKcal(act, kcalOverrides) {
+  function rtStravaKcal(act, kcalOverrides) {
     const ov = kcalOverrides && kcalOverrides[`strava-${act.id}`];
     if (typeof ov === "number" && ov >= 0) return ov;
     return typeof act.calories === "number" && act.calories > 0 ? act.calories : typeof act.kilojoules === "number" ? act.kilojoules / 4.184 / 0.24 : 0;
   }
-  function imSessionFuel(session, durationMin, gutCarbGPerH) {
-    if (!(durationMin >= IM_FUEL_MIN_SESSION_MIN)) return null;
-    const t = session.activityType;
-    if (t !== "Ride" && t !== "Run") return null;
-    const z = parseInt(session.zone, 10) || 2;
-    const gut = Math.min(120, Math.max(40, parseFloat(gutCarbGPerH) || IM_DEFAULT_GUT_CARB_G_PER_H));
-    let carb;
-    if (t === "Ride") carb = durationMin >= 180 ? gut : durationMin >= 120 ? Math.min(gut, 75) : 60;
-    else carb = durationMin >= 120 ? Math.min(gut, 75) : 60;
-    if (z >= 4 && durationMin < 120) carb = Math.min(carb, 60);
-    const fluid = Math.min(1e3, 500 + (z >= 3 ? 150 : 0) + (durationMin >= 180 ? 150 : 0) + (t === "Run" ? 100 : 0));
-    const sodium = Math.min(1e3, 500 + (durationMin >= 150 ? 200 : 0) + (z >= 3 ? 100 : 0) + (durationMin >= 240 ? 200 : 0));
-    const planFuel = session.fuel || {};
-    const pick = (k, v) => typeof planFuel[k] === "number" ? planFuel[k] : v;
-    const out = {
+  const RT_CARB_SHARE_BY_ZONE = { 1: 0.45, 2: 0.55, 3: 0.7, 4: 0.85, 5: 0.95 };
+  const RT_EFFORT_SHAPES = {
+    recovery: { label: "Easy / recovery", pre: null, post: null, note: "Normal meals; nothing extra needed." },
+    steady: { label: "Steady aerobic", pre: null, post: [0.8, 0.25], note: "Carbs in-session past ~75 min." },
+    long: { label: "Long endurance", pre: [1, 2], post: [1, 0.3], note: "Practise race-day fueling: start early, every 15\u201320 min." },
+    intensity: { label: "Short intensity", pre: [1, 1.5], post: [1, 0.3], note: "Arrive fuelled \u2014 glycogen limits quality work." },
+    raceSpecific: { label: "Long race-specific", pre: [1.5, 2], post: [1.2, 0.3], note: "Race-pace work at race-day intake: rehearse the plan." },
+    strength: { label: "Strength", pre: null, post: [0.5, 0.3], note: "Protein soon after; carbs if endurance work follows." }
+  };
+  const RT_FUEL_MIN_SESSION_MIN = 60;
+  function rtEffortShape(activityType, zone, durationMin) {
+    if (activityType === "Strength") return "strength";
+    if (zone >= 4 && durationMin < 120) return "intensity";
+    if (zone >= 3 && durationMin >= 120) return "raceSpecific";
+    if (durationMin >= 150) return "long";
+    if (zone <= 1 || durationMin < 60) return "recovery";
+    return "steady";
+  }
+  function rtInSessionFuel(shape, leg, effortMin, gut, planFuel) {
+    const t = leg.activityType;
+    const z = parseInt(leg.zone, 10) || 2;
+    let carb = 0;
+    if ((t === "Ride" || t === "Run" || t === "Other") && effortMin >= RT_FUEL_MIN_SESSION_MIN && shape !== "recovery" && shape !== "strength") {
+      if (shape === "long" || shape === "raceSpecific") carb = effortMin >= 180 ? gut : Math.min(gut, 75);
+      else if (effortMin >= 150) carb = Math.min(gut, 75);
+      else if (effortMin >= 90) carb = 60;
+      else carb = shape === "steady" && effortMin < 75 ? 0 : 30;
+      if (t === "Run") carb = Math.min(carb, Math.min(gut, 75));
+    }
+    const pf = planFuel || {};
+    if (!carb && typeof pf.carbGPerH !== "number") return null;
+    const fluid = Math.min(1e3, 500 + (z >= 3 ? 150 : 0) + (effortMin >= 180 ? 150 : 0) + (t === "Run" ? 100 : 0));
+    const sodium = Math.min(1e3, 500 + (effortMin >= 150 ? 200 : 0) + (z >= 3 ? 100 : 0) + (effortMin >= 240 ? 200 : 0));
+    const pick = (k, v) => typeof pf[k] === "number" ? pf[k] : v;
+    return {
       carbGPerH: pick("carbGPerH", carb),
       fluidMlPerH: pick("fluidMlPerH", fluid),
       sodiumMgPerH: pick("sodiumMgPerH", sodium),
-      fromPlan: typeof planFuel.carbGPerH === "number"
+      fromPlan: typeof pf.carbGPerH === "number"
     };
-    const hours = durationMin / 60;
-    return { ...out, totalCarbG: out.carbGPerH * hours, totalFluidMl: out.fluidMlPerH * hours, totalSodiumMg: out.sodiumMgPerH * hours };
   }
-  function imIsKeySession(session) {
+  function rtDayEfforts(sessions) {
+    const ordered = orderDaySessions(sessions);
+    const efforts = [];
+    const byLink = /* @__PURE__ */ new Map();
+    for (const s of ordered) {
+      const prev = s.after ? byLink.get(sessionLinkId(s.after)) : null;
+      if (prev) prev.legs.push(s);
+      else efforts.push({ legs: [s] });
+      byLink.set(sessionLinkId(s), prev || efforts[efforts.length - 1]);
+    }
+    return efforts;
+  }
+  function rtSessionFueling(sessions, kcalFor, weightKg, gut) {
+    return rtDayEfforts(sessions).map(({ legs }) => {
+      const durationMin = legs.reduce((s, l) => s + (l.durationMin || 0), 0);
+      const zone = durationMin > 0 ? Math.round(legs.reduce((s, l) => s + (parseInt(l.zone, 10) || 2) * l.durationMin, 0) / durationMin) : 2;
+      const type = legs.length === 1 ? legs[0].activityType : legs.every((l) => l.activityType === "Strength") ? "Strength" : "Brick";
+      const shapeId = rtEffortShape(type, zone, durationMin);
+      const shape = RT_EFFORT_SHAPES[shapeId];
+      let kcal = 0, carbBurnG = 0, personalized = true;
+      const legPlans = legs.map((l) => {
+        const k = kcalFor(l);
+        kcal += k.kcal;
+        personalized = personalized && k.personalized;
+        carbBurnG += k.kcal * (RT_CARB_SHARE_BY_ZONE[parseInt(l.zone, 10) || 2] || 0.6) / 4;
+        const fuel = rtInSessionFuel(shapeId, l, durationMin, gut, l.fuel);
+        const hours = (l.durationMin || 0) / 60;
+        return { session: l, fuel, totalCarbG: fuel ? fuel.carbGPerH * hours : 0, kcal: k.kcal, personalized: k.personalized };
+      });
+      const range = (r) => r && weightKg ? [r[0] * weightKg, r[1] * weightKg] : null;
+      return {
+        shape: shapeId,
+        label: shape.label,
+        note: shape.note,
+        legs: legPlans,
+        durationMin,
+        zone,
+        brick: legs.length > 1,
+        kcal,
+        personalized,
+        carbBurnGPerH: durationMin > 0 ? carbBurnG / (durationMin / 60) : 0,
+        inSessionCarbG: legPlans.reduce((s, l) => s + l.totalCarbG, 0),
+        preCarbG: range(shape.pre),
+        postCarbG: shape.post && weightKg ? shape.post[0] * weightKg : null,
+        postProteinG: shape.post && weightKg ? shape.post[1] * weightKg : null
+      };
+    });
+  }
+  function rtIsKeySession(session) {
     return session.key === true || (parseInt(session.zone, 10) || 0) >= 4 || session.durationMin >= 120;
   }
-  function imWeightTrend(weightLog) {
+  function rtWeightTrend(weightLog) {
     const keys = Object.keys(weightLog).filter((k) => typeof weightLog[k] === "number").sort();
     if (keys.length < 5) return null;
     const R = 0.45 * 0.45, Ql = 0.02 * 0.02, Qs = 2e-3 * 2e-3;
@@ -965,10 +1067,14 @@
       pctPerWeek: x1 * 7 / x0 * 100
     };
   }
-  async function apiIronmanCalibrate() {
-    const res = await fetchWithRetry("/api/ironman/calibrate", { method: "POST" });
+  async function apiRaceTrainingCalibrate() {
+    const res = await fetchWithRetry("/api/race-training/calibrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tzOffsetMin: -(/* @__PURE__ */ new Date()).getTimezoneOffset() })
+    });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Calibration failed (${res.status}).`);
+    if (!res.ok) throw new Error(data.error || `Re-fit failed (${res.status}).`);
     return data.calibration;
   }
   function Icon({ path, size = 14, color = "currentColor" }) {
@@ -1057,7 +1163,7 @@
       targetWeightKg: "",
       trendCalibration: true,
       trendMaxDeficitKcal: TREND_DEFICIT_DEFAULT_KCAL,
-      imLightDayMaxKcal: IM_LIGHT_DAY_DEFAULT_KCAL,
+      rtLightDayMaxKcal: RT_LIGHT_DAY_DEFAULT_KCAL,
       targetWindowDays: DEFAULT_TARGET_WINDOW_DAYS,
       proteinGPerKg: 1,
       minFatG: 100,
@@ -1096,12 +1202,12 @@
     const [macrosfirstPushError, setMacrosfirstPushError] = useState(null);
     const [macrosfirstPushing, setMacrosfirstPushing] = useState(false);
     const [macrosfirstPushRequest, setMacrosfirstPushRequest] = useState(0);
-    const [imCal, setImCal] = useState(null);
+    const [rtCal, setRtCal] = useState(null);
     const [kcalOverrides, setKcalOverrides] = useState({});
-    const [imCalibrating, setImCalibrating] = useState(false);
-    const [imCalError, setImCalError] = useState(null);
-    const [imProjection, setImProjection] = useState(null);
-    const [imProjectionError, setImProjectionError] = useState(null);
+    const [rtCalibrating, setRtCalibrating] = useState(false);
+    const [rtCalError, setRtCalError] = useState(null);
+    const [rtProjection, setRtProjection] = useState(null);
+    const [rtProjectionError, setRtProjectionError] = useState(null);
     useEffect(() => {
       (async () => {
         const [p, n, w, sched, matchOv, cached, stravaCached, mfLastSync] = await Promise.all([
@@ -1120,7 +1226,7 @@
         setMatchOverrides(matchOv);
         setMacrosfirstLastAutoSync(mfLastSync);
         const latestWeightDate = Object.keys(w).sort().pop();
-        const merged = { ...p || {} };
+        const merged = migrateIronmanProfile({ ...p || {} });
         if (latestWeightDate) merged.weightKg = String(w[latestWeightDate]);
         if (p || latestWeightDate) setProfile((prev) => ({ ...prev, ...merged }));
         if (cached) {
@@ -1151,42 +1257,59 @@
       if (loaded) storageSet("profile", profile);
     }, [profile, loaded]);
     useEffect(() => {
-      if (!loaded || !profile.ironmanMode) return;
+      if (!loaded || !profile.raceTrainingMode) return;
       let cancelled = false;
-      Promise.all([storageGet("ironman-calibration", null), storageGet("activity-kcal-overrides", {})]).then(([cal, ov]) => {
-        if (!cancelled) {
-          setImCal(cal);
-          setKcalOverrides(ov || {});
-        }
-      });
-      return () => {
-        cancelled = true;
-      };
-    }, [loaded, profile.ironmanMode]);
-    useEffect(() => {
-      if (!loaded || !profile.ironmanMode) return;
-      let cancelled = false;
-      setImProjectionError(null);
-      fetchWithRetry("/api/ironman/projection").then((r) => r.json().then((d) => ({ ok: r.ok, d }))).then(({ ok, d }) => {
+      Promise.all([storageGet("race-training-calibration", null), storageGet("activity-kcal-overrides", {})]).then(([cal, ov]) => {
         if (cancelled) return;
-        if (!ok || d.error) setImProjectionError(d.error || "Projection request failed.");
-        setImProjection(d);
-      }).catch((e) => {
-        if (!cancelled) setImProjectionError(e.message || "Could not reach /api/ironman/projection.");
+        setKcalOverrides(ov || {});
+        if (cal && cal.version === RT_CAL_VERSION) setRtCal(cal);
+        else recalibrateRaceTraining();
       });
       return () => {
         cancelled = true;
       };
-    }, [loaded, profile.ironmanMode, imCal]);
-    async function recalibrateIronman() {
-      setImCalibrating(true);
-      setImCalError(null);
+    }, [loaded, profile.raceTrainingMode]);
+    useEffect(() => {
+      if (!loaded || !profile.raceTrainingMode) return;
+      let cancelled = false;
+      setRtProjectionError(null);
+      fetchWithRetry("/api/race-training/projection").then((r) => r.json().then((d) => ({ ok: r.ok, d }))).then(({ ok, d }) => {
+        if (cancelled) return;
+        if (!ok || d.error) setRtProjectionError(d.error || "Projection request failed.");
+        setRtProjection(d);
+      }).catch((e) => {
+        if (!cancelled) setRtProjectionError(e.message || "Could not reach /api/race-training/projection.");
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [loaded, profile.raceTrainingMode, rtCal]);
+    async function recalibrateRaceTraining() {
+      setRtCalibrating(true);
+      setRtCalError(null);
       try {
-        setImCal(await apiIronmanCalibrate());
+        const cal = await apiRaceTrainingCalibrate();
+        setRtCal(cal);
+        const sc = await storageGet("strava-cache", null);
+        const hrById = {};
+        for (const a of sc && sc.activities || []) {
+          if (a.average_heartrate != null || a.max_heartrate != null) hrById[a.id] = a;
+        }
+        setStravaData((prev) => {
+          let changed = false;
+          const activities = prev.activities.map((a) => {
+            var _a, _b;
+            const h = hrById[a.id];
+            if (!h || a.average_heartrate != null && a.max_heartrate != null) return a;
+            changed = true;
+            return { ...a, average_heartrate: (_a = a.average_heartrate) != null ? _a : h.average_heartrate, max_heartrate: (_b = a.max_heartrate) != null ? _b : h.max_heartrate };
+          });
+          return changed ? { ...prev, activities } : prev;
+        });
       } catch (e) {
-        setImCalError(e.message || "Calibration failed.");
+        setRtCalError(e.message || "Re-fit failed.");
       } finally {
-        setImCalibrating(false);
+        setRtCalibrating(false);
       }
     }
     const [importError, setImportError] = useState(null);
@@ -1492,6 +1615,7 @@
       try {
         await Promise.all([fetchIntervals(), fetchStrava(), syncMacrosFirst()]);
         requestMacrosFirstTargetPush();
+        if (profile.raceTrainingMode) recalibrateRaceTraining();
       } finally {
         setSyncAllRunning(false);
         setSyncAllFinishedAt((/* @__PURE__ */ new Date()).toISOString());
@@ -1526,10 +1650,14 @@
       const stravaSyncedSet = new Set(stravaData.syncedDates);
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
       const sortedWeightKeys = Object.keys(weightLog).sort();
+      const libraryByDate = {};
+      for (const a of getActivityLibrary(stravaData, intervalsData)) (libraryByDate[a.date] || (libraryByDate[a.date] = [])).push(a);
       const days = [];
-      const im = imCalibrationReady(profile, imCal);
-      const imNeat = im ? parseFloat(imCal.energyBalance.neat) : null;
-      const imScale = im ? parseFloat(imCal.energyBalance.activityScale) : null;
+      const rt = rtModel(profile, rtCal);
+      const rtActive = !!(rt && rt.active);
+      const rtNeat = rtActive ? rt.neat : null;
+      const rtScale = rtActive ? rt.scale : null;
+      const rtGut = getRtGutCarbGPerH(profile);
       let carryRepaymentKcal = 0;
       for (let i = rangeDays - 1 + targetWindowDays; i >= -FORWARD_DAYS; i--) {
         const d = daysAgo(i);
@@ -1544,11 +1672,12 @@
         const raceToday = upcomingRace && upcomingRace.raceDate === key ? upcomingRace : null;
         const weightForDay = (_b = (_a = weightLog[key]) != null ? _a : weightOnOrBefore(weightLog, sortedWeightKeys, key)) != null ? _b : parseFloat(profile.weightKg) || null;
         let exerciseKcal = 0, epocKcal = 0, source = null;
+        const plannedKcalById = /* @__PURE__ */ new Map();
         let durationSec = 0, ifWeightedSum = 0;
         if (stravaActs.length) {
           source = "strava";
           for (const a of stravaActs) {
-            const kcal = im ? imStravaKcal(a, kcalOverrides) : typeof a.calories === "number" && a.calories > 0 ? a.calories : typeof a.kilojoules === "number" ? a.kilojoules / 4.184 / 0.24 : 0;
+            const kcal = rtActive ? rtStravaKcal(a, kcalOverrides) : typeof a.calories === "number" && a.calories > 0 ? a.calories : typeof a.kilojoules === "number" ? a.kilojoules / 4.184 / 0.24 : 0;
             exerciseKcal += kcal;
             const IF = stravaIntensityFactor(a);
             epocKcal += kcal * epocFactorFor(IF) * profile.epocSensitivity;
@@ -1570,8 +1699,9 @@
           for (const s of scheduledSessions) {
             const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
             const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
-            const imKcal = im ? imPlannedSessionKcal(imCal, s, s.durationMin) : null;
-            const kcal = imKcal != null ? imKcal : estimatePlannedKcal(s, s.durationMin, weightForDay, matchedKcalRates);
+            const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
+            const kcal = cost.kcal;
+            plannedKcalById.set(s.id, cost);
             exerciseKcal += kcal;
             epocKcal += kcal * epocFactorFor(effIF) * profile.epocSensitivity;
             durationSec += s.durationMin * 60;
@@ -1580,13 +1710,32 @@
         } else if (raceToday) {
           source = "planned";
           const raceIF = raceToday.sourceActivity ? raceToday.sourceActivity.intensityFactor : ZONES[raceToday.zone - 1].if;
-          const kcal = estimatePlannedKcal(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates);
+          const kcal = plannedSessionCost(raceToday, raceToday.durationMin, weightForDay, matchedKcalRates, rt).kcal;
           exerciseKcal += kcal;
           epocKcal += kcal * epocFactorFor(raceIF) * profile.epocSensitivity;
           durationSec += raceToday.durationMin * 60;
           ifWeightedSum += raceIF * (raceToday.durationMin * 60);
         } else if (stravaSynced) {
           source = "strava";
+        }
+        let stackedKcal = 0;
+        const stackedSessions = [];
+        if ((source === "strava" || source === "intervals") && key >= todayKey && scheduledSessions.some((s) => s.stackOnActuals)) {
+          const plannedItems = raceToday ? [{ ...raceToday, isRace: true }, ...scheduledSessions] : scheduledSessions;
+          const { pairs } = matchDayActivities(plannedItems, libraryByDate[key] || [], (matchOverrides || {})[key]);
+          for (const { planned: s, actual } of pairs) {
+            if (actual || s.isRace || !s.stackOnActuals) continue;
+            const baseIF = s.sourceActivity ? s.sourceActivity.intensityFactor : ZONES[s.zone - 1].if;
+            const effIF = s.taperIntensityFactor ? baseIF * s.taperIntensityFactor : baseIF;
+            const cost = plannedSessionCost(s, s.durationMin, weightForDay, matchedKcalRates, rt);
+            plannedKcalById.set(s.id, cost);
+            exerciseKcal += cost.kcal;
+            epocKcal += cost.kcal * epocFactorFor(effIF) * profile.epocSensitivity;
+            durationSec += s.durationMin * 60;
+            ifWeightedSum += effIF * (s.durationMin * 60);
+            stackedKcal += cost.kcal;
+            stackedSessions.push(s);
+          }
         }
         const durationMin = durationSec / 60;
         const avgIF = durationSec > 0 ? ifWeightedSum / durationSec : 0.5;
@@ -1601,9 +1750,9 @@
         const tsb = ctl !== null && atl !== null ? ctl - atl : null;
         let fatigueBuffer = profile.fatigueBuffer && tsb !== null && tsb < -10 ? dayBmr * 0.05 : 0;
         let baseline = profile.neatMode === "offset" ? dayBmr + (parseFloat(profile.neatOffset) || 0) : dayBmr * (parseFloat(profile.neatFactor) || 1.15);
-        if (im) {
-          baseline = dayBmr * imNeat;
-          epocKcal = exerciseKcal * (imScale - 1);
+        if (rtActive) {
+          baseline = dayBmr * rtNeat;
+          epocKcal = exerciseKcal * (rtScale - 1);
           fatigueBuffer = 0;
         }
         const demand = baseline + exerciseKcal + epocKcal + fatigueBuffer;
@@ -1626,21 +1775,21 @@
         const blend = intensityBlend(avgIF);
         const effectiveBlend = raceLoading ? 1 : blend;
         const iocCarbGPerKg = fuelTier.carbLo + (fuelTier.carbHi - fuelTier.carbLo) * blend;
-        const imCarbGPerKg = im ? Math.max(iocCarbGPerKg, imCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
-        const normalCarbTargetG = weightForDay ? weightForDay * (im ? imCarbGPerKg : iocCarbGPerKg) : null;
+        const rtCarbGPerKg = rtActive ? Math.max(iocCarbGPerKg, rtCarbGPerKgForLoad(exerciseKcal + epocKcal)) : null;
+        const normalCarbTargetG = weightForDay ? weightForDay * (rtActive ? rtCarbGPerKg : iocCarbGPerKg) : null;
         const preloadCapGPerKg = parseFloat(profile.maxPreloadCarbGPerKg) || 12;
         let effectiveCarbGPerKg = effectiveTier.carbLo + (effectiveTier.carbHi - effectiveTier.carbLo) * effectiveBlend;
         if (preloading || raceLoading) effectiveCarbGPerKg = Math.min(effectiveCarbGPerKg, preloadCapGPerKg);
-        if (im) effectiveCarbGPerKg = preloading || raceLoading ? Math.max(imCarbGPerKg, effectiveCarbGPerKg) : imCarbGPerKg;
+        if (rtActive) effectiveCarbGPerKg = preloading || raceLoading ? Math.max(rtCarbGPerKg, effectiveCarbGPerKg) : rtCarbGPerKg;
         const carbTargetG = weightForDay ? weightForDay * effectiveCarbGPerKg : null;
         const extraCarbKcal = (preloading || raceLoading) && carbTargetG !== null && normalCarbTargetG !== null && carbTargetG > normalCarbTargetG ? (carbTargetG - normalCarbTargetG) * 4 : 0;
         const borrowRatio = Math.min(1, Math.max(0, parseFloat(profile.preloadBorrowRatio)));
         const borrowedKcal = raceLoading ? extraCarbKcal : extraCarbKcal * (isNaN(borrowRatio) ? 1 : borrowRatio);
         const repaidKcal = carryRepaymentKcal;
-        const imLightTrainingDay = im && exerciseKcal > 0 && exerciseKcal + epocKcal <= getImLightDayMaxKcal(profile) && !preloading && !raceLoading;
-        const imFloorKcal = im && exerciseKcal > 0 ? demand + (imLightTrainingDay ? Math.min(0, calibrationKcal) : 0) : 0;
+        const rtLightTrainingDay = rtActive && exerciseKcal > 0 && exerciseKcal + epocKcal <= getRtLightDayMaxKcal(profile) && !preloading && !raceLoading;
+        const rtFloorKcal = rtActive && exerciseKcal > 0 ? demand + (rtLightTrainingDay ? Math.min(0, calibrationKcal) : 0) : 0;
         const carbDrivenTargetRaw = baseTarget - repaidKcal + borrowedKcal;
-        const carbDrivenTarget = im ? Math.max(carbDrivenTargetRaw, imFloorKcal) : carbDrivenTargetRaw;
+        const carbDrivenTarget = rtActive ? Math.max(carbDrivenTargetRaw, rtFloorKcal) : carbDrivenTargetRaw;
         const proteinWeightKg = parseFloat(profile.targetWeightKg) || weightForDay;
         const proteinTargetG = proteinWeightKg ? proteinWeightKg * (parseFloat(profile.proteinGPerKg) || 1) : null;
         const carbLoadFatFloorPct = parseFloat(profile.carbLoadFatFloorPct);
@@ -1678,7 +1827,7 @@
         const newDebtToday = carbRepaymentKcal + (raceLoading ? 0 : floorExcessKcal);
         if (debtStrategy === "rolloverCapped") {
           const targetWithoutRepayBase = weightForDay ? Math.max(baseTarget + borrowedKcal, macroFloorKcal) : baseTarget + borrowedKcal;
-          const targetWithoutRepay = im ? Math.max(targetWithoutRepayBase, imFloorKcal) : targetWithoutRepayBase;
+          const targetWithoutRepay = rtActive ? Math.max(targetWithoutRepayBase, rtFloorKcal) : targetWithoutRepayBase;
           const realizedRepayment = targetWithoutRepay - target;
           const unrealizedRepayment = Math.max(0, repaidKcal - realizedRepayment);
           carryRepaymentKcal = Math.min(newDebtToday + unrealizedRepayment, ROLLOVER_DEBT_CAP_KCAL);
@@ -1724,15 +1873,19 @@
           preloadSession,
           borrowedKcal,
           repaidKcal,
+          stackedKcal,
+          stackedSessions,
+          // planned-but-not-yet-synced sessions counted on top of synced ones
           // Every term that sums to this day's Target, in the order the model
           // applies them — the Target vs. intake tooltip renders it as a
-          // stack-up. The floor terms are whatever the IronMan under-fueling
+          // stack-up. The floor terms are whatever the Race Training under-fueling
           // floor and the macro (fat) floor / debt strategy added on top, so
           // the parts always sum exactly to the displayed Target.
           targetStack: {
             bmr: dayBmr,
             neat: baseline - dayBmr,
-            exercise: exerciseKcal,
+            exercise: exerciseKcal - stackedKcal,
+            stacked: stackedKcal,
             epoc: epocKcal,
             fatigue: fatigueBuffer,
             demand,
@@ -1740,11 +1893,11 @@
             calibration: calibrationKcal,
             repaid: -repaidKcal,
             borrowed: borrowedKcal,
-            imFloor: carbDrivenTarget - carbDrivenTargetRaw,
+            rtFloor: carbDrivenTarget - carbDrivenTargetRaw,
             macroFloor: targetDisplay - carbDrivenTarget,
             macroFloorWhy: macroFloorReason(targetDisplay - carbDrivenTarget, carbDrivenTarget, carbTargetGDisplay, proteinTargetG, fatTargetGDisplay, weightForDay, raceLoading, preloading, parseFloat(profile.minFatG) || 100),
             target: targetDisplay,
-            im: !!im
+            rt: rtActive
           },
           taper,
           raceLoading,
@@ -1753,22 +1906,28 @@
           // regression the trend correction uses), and the goal's rate.
           actualRateKgWk: dayTrend.insufficient ? null : dayTrend.actualWeeklyRateKg,
           goalRateKgWk: dayTrend.insufficient ? weightForDay ? goalParamsForDay.sign * (goalParamsForDay.ratePct / 100) * weightForDay : null : dayTrend.targetWeeklyRateKg,
-          ...im ? {
-            imGoalKcal: goalAdjustmentKcal,
-            imTrendKcal: calibrationKcal,
-            imGoalSign: goalParamsForDay.sign,
-            imMode: true,
-            imCarbGPerKg,
-            imFloorKcal,
-            imLightTrainingDay,
-            imFloorApplied: imFloorKcal > 0 && carbDrivenTargetRaw < imFloorKcal,
-            imSessionFuel: (source === "planned" ? scheduledSessions : []).map((s) => ({ session: s, fuel: imSessionFuel(s, s.durationMin, profile.imGutCarbGPerH) })).filter((x) => x.fuel),
-            imKeySessions: scheduledSessions.filter(imIsKeySession)
+          ...rtActive ? {
+            rtGoalKcal: goalAdjustmentKcal,
+            rtTrendKcal: calibrationKcal,
+            rtGoalSign: goalParamsForDay.sign,
+            rtMode: true,
+            rtCarbGPerKg,
+            rtFloorKcal,
+            rtLightTrainingDay,
+            rtFloorApplied: rtFloorKcal > 0 && carbDrivenTargetRaw < rtFloorKcal
+          } : null,
+          // Fueling minimums by effort shape — guidance only, shown whenever
+          // the mode is on (personal or standard session costs alike).
+          ...rt ? {
+            rtFueling: source === "planned" || stackedSessions.length ? rtSessionFueling(source === "planned" ? scheduledSessions : stackedSessions, (l) => plannedKcalById.get(l.id) || plannedSessionCost(l, l.durationMin, weightForDay, matchedKcalRates, rt), weightForDay, rtGut) : [],
+            rtPlannedPersonal: [...plannedKcalById.values()].filter((v) => v.personalized).length,
+            rtPlannedTotal: plannedKcalById.size,
+            rtKeySessions: scheduledSessions.filter(rtIsKeySession)
           } : null
         });
       }
       return days;
-    }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, imCal, kcalOverrides]);
+    }, [intervalsData, stravaData, nutrition, weightLog, schedule, bmr, profile, rangeDays, targetWindowDays, matchedKcalRates, rtCal, kcalOverrides, matchOverrides]);
     useEffect(() => {
       if (!macrosfirstPushRequest || !macrosfirstStatus.pushTargets) return;
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
@@ -1812,25 +1971,28 @@
         cancelled = true;
       };
     }, [macrosfirstPushRequest]);
-    const ironmanStatus = useMemo(() => {
-      if (!imCalibrationReady(profile, imCal)) return null;
+    const rtStatus = useMemo(() => {
+      const rt = rtModel(profile, rtCal);
+      if (!rt) return null;
       const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
       const past = dailyRows.filter((r) => r.date < todayKey && r.intake !== null).slice(-7);
       const avgIntake = past.length ? past.reduce((s, r) => s + r.intake, 0) / past.length : null;
       const avgDemand = past.length ? past.reduce((s, r) => s + r.demand, 0) / past.length : null;
       const rollingGap = avgIntake !== null ? avgIntake - avgDemand : null;
-      const trend = imWeightTrend(weightLog);
+      const trend = rtWeightTrend(weightLog);
       const today = dailyRows.find((r) => r.date === todayKey) || null;
       const upcoming = dailyRows.filter((r) => r.date >= todayKey);
-      const recentKey = dailyRows.filter((r) => r.date <= todayKey && r.date >= shiftDateKey(todayKey, -1) && r.imKeySessions && r.imKeySessions.length);
+      const recentKey = dailyRows.filter((r) => r.date <= todayKey && r.date >= shiftDateKey(todayKey, -1) && r.rtKeySessions && r.rtKeySessions.length);
       return {
+        active: rt.active,
+        cal: rt.cal,
         nDays: past.length,
         avgIntake,
         avgDemand,
         rollingGap,
-        underfueled: rollingGap !== null && past.length >= 4 && rollingGap < -IM_UNDERFUEL_KCAL,
+        underfueled: rt.active && rollingGap !== null && past.length >= 4 && rollingGap < -RT_UNDERFUEL_KCAL,
         trend,
-        weightFalling: !!(trend && trend.pctPerWeek < -IM_WEIGHT_DROP_PCT_PER_WEEK),
+        weightFalling: rt.active && !!(trend && trend.pctPerWeek < -RT_WEIGHT_DROP_PCT_PER_WEEK),
         today,
         remainingKcal: today ? today.target - (today.intake || 0) : null,
         remainingCarbG: today && today.carbTargetG !== null ? today.carbTargetG - (today.carbs || 0) : null,
@@ -1838,9 +2000,9 @@
         upcoming,
         recentKey,
         weightKg: parseFloat(profile.weightKg) || null,
-        goalFloor: imGoalFloorSummary(upcoming)
+        goalFloor: rtGoalFloorSummary(upcoming)
       };
-    }, [dailyRows, weightLog, profile, imCal]);
+    }, [dailyRows, weightLog, profile, rtCal]);
     const summary = useMemo(() => {
       const withIntake = dailyRows.filter((d) => d.intake !== null);
       const withGap = dailyRows.filter((d) => d.gap !== null);
@@ -1978,11 +2140,11 @@
         trendCorrection,
         weightTrendAvg,
         weightGoalStatus,
-        imCal,
-        imCalibrating,
-        imCalError,
-        onRecalibrate: recalibrateIronman,
-        imGoalFloor: ironmanStatus ? ironmanStatus.goalFloor : null,
+        rtCal,
+        rtCalibrating,
+        rtCalError,
+        onRecalibrate: recalibrateRaceTraining,
+        rtGoalFloor: rtStatus ? rtStatus.goalFloor : null,
         onFetch: pullAll,
         fetching: fetching || stravaFetching,
         fetchError,
@@ -2035,7 +2197,8 @@
         profile,
         setProfile,
         weightLog,
-        matchedKcalRates
+        matchedKcalRates,
+        rtCal
       }
     ), tab === "designer" && /* @__PURE__ */ React.createElement(
       TrainingDesignerTab,
@@ -2052,7 +2215,8 @@
         profile,
         setProfile,
         weightLog,
-        matchedKcalRates
+        matchedKcalRates,
+        rtCal
       }
     ), tab === null && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, padding: "40px 0", textAlign: "center" } }, "Loading\u2026"), tab === "dashboard" && /* @__PURE__ */ React.createElement(
       DashboardSyncBar,
@@ -2082,10 +2246,12 @@
         targetWeightKg: parseFloat(profile.targetWeightKg) || null,
         units,
         targetWindowDays,
-        ironmanStatus,
-        imProjection: profile.ironmanMode ? imProjection : null,
-        imProjectionError: profile.ironmanMode ? imProjectionError : null,
-        imMissingCalibration: !!profile.ironmanMode && !imCalibrationReady(profile, imCal)
+        rtStatus,
+        rtProjection: profile.raceTrainingMode ? rtProjection : null,
+        rtProjectionError: profile.raceTrainingMode ? rtProjectionError : null,
+        rtCalibrating,
+        rtCalError,
+        onRtRecalibrate: recalibrateRaceTraining
       }
     )));
   }
@@ -2282,7 +2448,7 @@
       ))
     ), importFileError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, importFileError), !importFileError && importFileNotice && /* @__PURE__ */ React.createElement(Banner, { kind: "success" }, importFileNotice));
   }
-  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
+  function SetupTab({ profile, setProfile, bmr, lastFetched, stravaStatus, stravaError, stravaLastFetched, stravaSyncedCount, intervalsStatus, intervalsSyncedCount, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor, onFetch, fetching, fetchError, rangeDays, setRangeDays, onImportScheduleFile, scheduleImportError, scheduleImportNotice, macrosfirstStatus, macrosfirstFetching, macrosfirstError, onSyncMacrosFirst, macrosfirstLastAutoSync, onSetMacrosfirstPushTargets, macrosfirstPushing, macrosfirstPushError }) {
     var _a, _b, _c, _d;
     const set = (k) => (e) => setProfile((p) => ({ ...p, [k]: e.target.value }));
     const units = profile.units || "metric";
@@ -2462,14 +2628,14 @@
           /* @__PURE__ */ React.createElement("option", { value: "absorb" }, "1 \u2014 Absorb at the floor (default)"),
           /* @__PURE__ */ React.createElement("option", { value: "flexCarbs" }, "2 \u2014 Flex carbs to collect the debt"),
           /* @__PURE__ */ React.createElement("option", { value: "rolloverCapped" }, "3 \u2014 Roll debt forward (capped)")
-        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, profile.preloadDebtStrategy === "flexCarbs" ? "On the day a pre-load is repaid, if carbs + protein alone already exceed what's owed back, that day's carb target itself flexes down toward its tier's low end (never below it) so the repayment actually reduces Target instead of being swallowed by the macro floor." : profile.preloadDebtStrategy === "rolloverCapped" ? `Any repayment the macro floor swallows (see "Absorb") rolls forward to the next day instead of being written off, capped at ${ROLLOVER_DEBT_CAP_KCAL} kcal outstanding so it can't compound indefinitely \u2014 anything past the cap is still written off.` : "The usual behavior: if carb + protein minimums alone leave no room for a pre-load repayment to lower Target, that unpaid portion is simply written off rather than carried or forced through. Simple, but on a high-carb/high-protein setup the repayment can be invisible most of the time."))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: profile.fatigueBuffer, onChange: (e) => setProfile((p) => ({ ...p, fatigueBuffer: e.target.checked })) }), "Add a +5% BMR recovery buffer on days with a strongly negative training stress balance (TSB < \u221210)"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, fontSize: 12, color: dim, alignItems: "flex-start", marginTop: 18 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.info, size: 14, color: dim }), /* @__PURE__ */ React.createElement("div", null, "BMR uses the Mifflin-St Jeor equation. The training and recovery adjustments beyond that are heuristics commonly used in endurance-coaching practice, not a single peer-reviewed formula \u2014 tune the sliders above to match how your coach or experience calibrates it.")), /* @__PURE__ */ React.createElement(ExpenditureAudit, { profile, setProfile }))
+        ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, profile.preloadDebtStrategy === "flexCarbs" ? "On the day a pre-load is repaid, if carbs + protein alone already exceed what's owed back, that day's carb target itself flexes down toward its tier's low end (never below it) so the repayment actually reduces Target instead of being swallowed by the macro floor." : profile.preloadDebtStrategy === "rolloverCapped" ? `Any repayment the macro floor swallows (see "Absorb") rolls forward to the next day instead of being written off, capped at ${ROLLOVER_DEBT_CAP_KCAL} kcal outstanding so it can't compound indefinitely \u2014 anything past the cap is still written off.` : "The usual behavior: if carb + protein minimums alone leave no room for a pre-load repayment to lower Target, that unpaid portion is simply written off rather than carried or forced through. Simple, but on a high-carb/high-protein setup the repayment can be invisible most of the time."))), /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, marginTop: 18, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: profile.fatigueBuffer, onChange: (e) => setProfile((p) => ({ ...p, fatigueBuffer: e.target.checked })) }), "Add a +5% BMR recovery buffer on days with a strongly negative training stress balance (TSB < \u221210)"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, fontSize: 12, color: dim, alignItems: "flex-start", marginTop: 18 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.info, size: 14, color: dim }), /* @__PURE__ */ React.createElement("div", null, "BMR uses the Mifflin-St Jeor equation. The training and recovery adjustments beyond that are heuristics commonly used in endurance-coaching practice, not a single peer-reviewed formula \u2014 tune the sliders above to match how your coach or experience calibrates it.")), /* @__PURE__ */ React.createElement(ExpenditureAudit, { profile, setProfile, rtActive: !!(rtModel(profile, rtCal) || {}).active }))
       },
       {
         id: "goal",
         title: "Goal",
         icon: ICONS.trophy,
         iconColor: amber,
-        keywords: "maintain build lose rate target weight trend calibration window ironman",
+        keywords: "maintain build lose rate target weight trend calibration window race training mode ironman heart rate zones neat epoc fueling",
         summary: (goalParams == null ? void 0 : goalParams.label) || null,
         content: /* @__PURE__ */ React.createElement(
           GoalCard,
@@ -2480,10 +2646,10 @@
             trendCorrection,
             weightTrendAvg,
             weightGoalStatus,
-            imGoalFloor,
-            imCal,
-            imCalibrating,
-            imCalError,
+            rtGoalFloor,
+            rtCal,
+            rtCalibrating,
+            rtCalError,
             onRecalibrate
           }
         )
@@ -2746,7 +2912,7 @@
     filtered.push({ date: today, goal: next.goal, buildRatePct: next.buildRatePct, loseRatePct: next.loseRatePct });
     return { ...p, ...overrides, goalHistory: filtered };
   }
-  function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, imCal, imCalibrating, imCalError, onRecalibrate, imGoalFloor }) {
+  function GoalCard({ profile, setProfile, goalParams, trendCorrection, weightTrendAvg, weightGoalStatus, rtCal, rtCalibrating, rtCalError, onRecalibrate, rtGoalFloor }) {
     const setGoal = (goal) => setProfile((p) => recordGoalHistory(p, { goal }));
     const range = profile.goal === "build" ? GOAL_DEFAULTS.build : profile.goal === "lose" ? GOAL_DEFAULTS.lose : null;
     const rateKey = profile.goal === "build" ? "buildRatePct" : "loseRatePct";
@@ -2801,18 +2967,18 @@
         onCommit: (v) => setProfile((p) => ({ ...p, trendMaxDeficitKcal: parseFloat(v) }))
       }
     ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "When your weight is rising faster than the ", goalParams.label.toLowerCase(), " rate, trend calibration trims the target by at most this much \u2014 a slow pull back rather than a hard cut. Falling behind the rate can still be corrected upward by up to +", TREND_CORRECTION_MAX_SURPLUS_KCAL, " kcal/day.")), /* @__PURE__ */ React.createElement(
-      IronmanModeSettings,
+      RaceTrainingSettings,
       {
         profile,
         setProfile,
-        imCal,
-        imCalibrating,
-        imCalError,
+        rtCal,
+        rtCalibrating,
+        rtCalError,
         onRecalibrate
       }
-    ), trendCorrection && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12, fontFamily: mono, fontSize: 12, color: dim } }, trendCorrection.insufficient ? `Gathering data \u2014 ${trendCorrection.n} weight entries in the last ${getTargetWindowDays(profile)} days, need ~8+ spanning 10+ days.` : `Trend: ${trendCorrection.actualWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.actualWeeklyRateKg, units), 2)} ${wUnit}/wk actual vs ${trendCorrection.targetWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.targetWeeklyRateKg, units), 2)} ${wUnit}/wk target \u2192 correction ${trendCorrection.correctionKcal >= 0 ? "+" : ""}${fmt(trendCorrection.correctionKcal)} kcal/day`), imGoalFloor && /* @__PURE__ */ React.createElement(ImGoalFloorNote, { info: imGoalFloor, goalLabel: goalParams.label, lightDayMaxKcal: getImLightDayMaxKcal(profile) }));
+    ), trendCorrection && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12, fontFamily: mono, fontSize: 12, color: dim } }, trendCorrection.insufficient ? `Gathering data \u2014 ${trendCorrection.n} weight entries in the last ${getTargetWindowDays(profile)} days, need ~8+ spanning 10+ days.` : `Trend: ${trendCorrection.actualWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.actualWeeklyRateKg, units), 2)} ${wUnit}/wk actual vs ${trendCorrection.targetWeeklyRateKg >= 0 ? "+" : ""}${fmt(kgToDisplay(trendCorrection.targetWeeklyRateKg, units), 2)} ${wUnit}/wk target \u2192 correction ${trendCorrection.correctionKcal >= 0 ? "+" : ""}${fmt(trendCorrection.correctionKcal)} kcal/day`), rtGoalFloor && /* @__PURE__ */ React.createElement(RtGoalFloorNote, { info: rtGoalFloor, goalLabel: goalParams.label, lightDayMaxKcal: getRtLightDayMaxKcal(profile) }));
   }
-  function ExpenditureAudit({ profile, setProfile }) {
+  function ExpenditureAudit({ profile, setProfile, rtActive }) {
     var _a;
     const [days, setDays] = useState(56);
     const [audit, setAudit] = useState(null);
@@ -2848,7 +3014,7 @@
       const n = parseInt(e.target.value, 10);
       setDays(n);
       if (audit) run(n);
-    }, style: { width: "auto" } }, [28, 56, 84, 120].map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, "Last ", n, " days"))), /* @__PURE__ */ React.createElement("button", { onClick: () => run(), disabled: loading, style: { padding: "7px 12px", fontSize: 12 } }, loading ? "Analyzing\u2026" : audit ? "Re-run" : "Analyze")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6 } }, "Uses your food log, weigh-ins and synced workouts: what you ate, minus what went into (or came out of) body weight, is what you burned. Take away device workout calories and the rest is BMR + food thermogenesis + NEAT + EPOC \u2014 compared here with what the sliders above assume."), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), audit && !audit.ok && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, audit.reason), p && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, fontFamily: mono, marginBottom: 6 } }, p.start, " \u2192 ", p.end, " \xB7 ", p.days, " days \xB7 ", audit.weighInsInWindow, " weigh-ins \xB7 ", Math.round(p.intakeCoverage * 100), "% food-logged \xB7 ", Math.round(p.exerciseCoverage * 100), "% training synced"), /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { style: { fontSize: 12.5, borderCollapse: "collapse" } }, /* @__PURE__ */ React.createElement("tbody", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Mean logged intake"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.meanIntake)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "kcal/day")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Stored as body weight"), /* @__PURE__ */ React.createElement("td", { style: num }, signed(p.storageKcal)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "trend ", p.rateKgPerWeek >= 0 ? "+" : "", p.rateKgPerWeek, " kg/wk")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "Observed expenditure"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600 } }, fmt(p.observedTdee)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "\xB1 ", fmt(p.sd))), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "\u2212 Workouts (device)"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.exerciseKcal)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.trainingHoursPerDay, " h/day")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "= Non-exercise"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600 } }, fmt(p.nonExercise)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.nonExerciseFactor, "\xD7 BMR")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14, color: dim } }, "BMR"), /* @__PURE__ */ React.createElement("td", { style: { ...num, color: dim } }, fmt(p.bmr)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14, color: dim } }, "Food thermogenesis (~10%)"), /* @__PURE__ */ React.createElement("td", { style: { ...num, color: dim } }, fmt(p.tef)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14 } }, "NEAT + EPOC + other"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.neatEpocOther)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Model assumes (non-exercise)"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.app.nonExercise)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.app.nonExerciseFactor, "\xD7 BMR \xB7 EPOC ", fmt(p.app.epoc), p.app.fatigue ? ` \xB7 buffer ${fmt(p.app.fatigue)}` : "")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "Gap"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600, color: rec.changeSuggested ? amber : mint } }, signed(p.gap)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "kcal/day ", p.gap > 0 ? "model is under-counting" : "model is over-counting"))))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12, padding: "8px 10px", border: `1px solid ${rec.changeSuggested ? amber : line}`, borderRadius: 4, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("span", { style: { flex: 1, minWidth: 220 } }, offsetMode ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Suggested NEAT offset ", /* @__PURE__ */ React.createElement("b", null, fmt(rec.neatOffset), " kcal"), " \xB1 ", fmt(rec.neatOffsetSd), " (now ", fmt(curValue), ")") : /* @__PURE__ */ React.createElement(React.Fragment, null, "Suggested NEAT factor ", /* @__PURE__ */ React.createElement("b", null, rec.neatFactor, "\xD7"), " \xB1 ", rec.neatFactorSd, " (now ", curValue, "\xD7)"), " ", "\xB7 confidence ", rec.confidence, rec.changeSuggested ? "" : " \xB7 within noise of the current setting"), profile.ironmanMode ? /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "IronMan mode uses its own calibrated NEAT \u2014 Recalibrate in Goal instead.") : /* @__PURE__ */ React.createElement(
+    }, style: { width: "auto" } }, [28, 56, 84, 120].map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, "Last ", n, " days"))), /* @__PURE__ */ React.createElement("button", { onClick: () => run(), disabled: loading, style: { padding: "7px 12px", fontSize: 12 } }, loading ? "Analyzing\u2026" : audit ? "Re-run" : "Analyze")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6 } }, "Uses your food log, weigh-ins and synced workouts: what you ate, minus what went into (or came out of) body weight, is what you burned. Take away device workout calories and the rest is BMR + food thermogenesis + NEAT + EPOC \u2014 compared here with what the sliders above assume."), error && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, error), audit && !audit.ok && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, audit.reason), p && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 12 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, fontFamily: mono, marginBottom: 6 } }, p.start, " \u2192 ", p.end, " \xB7 ", p.days, " days \xB7 ", audit.weighInsInWindow, " weigh-ins \xB7 ", Math.round(p.intakeCoverage * 100), "% food-logged \xB7 ", Math.round(p.exerciseCoverage * 100), "% training synced"), /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { style: { fontSize: 12.5, borderCollapse: "collapse" } }, /* @__PURE__ */ React.createElement("tbody", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Mean logged intake"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.meanIntake)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "kcal/day")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Stored as body weight"), /* @__PURE__ */ React.createElement("td", { style: num }, signed(p.storageKcal)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "trend ", p.rateKgPerWeek >= 0 ? "+" : "", p.rateKgPerWeek, " kg/wk")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "Observed expenditure"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600 } }, fmt(p.observedTdee)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "\xB1 ", fmt(p.sd))), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "\u2212 Workouts (device)"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.exerciseKcal)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.trainingHoursPerDay, " h/day")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "= Non-exercise"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600 } }, fmt(p.nonExercise)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.nonExerciseFactor, "\xD7 BMR")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14, color: dim } }, "BMR"), /* @__PURE__ */ React.createElement("td", { style: { ...num, color: dim } }, fmt(p.bmr)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14, color: dim } }, "Food thermogenesis (~10%)"), /* @__PURE__ */ React.createElement("td", { style: { ...num, color: dim } }, fmt(p.tef)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, paddingLeft: 14 } }, "NEAT + EPOC + other"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.neatEpocOther)), /* @__PURE__ */ React.createElement("td", null)), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: cell }, "Model assumes (non-exercise)"), /* @__PURE__ */ React.createElement("td", { style: num }, fmt(p.app.nonExercise)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, p.app.nonExerciseFactor, "\xD7 BMR \xB7 EPOC ", fmt(p.app.epoc), p.app.fatigue ? ` \xB7 buffer ${fmt(p.app.fatigue)}` : "")), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { style: { ...cell, fontWeight: 600 } }, "Gap"), /* @__PURE__ */ React.createElement("td", { style: { ...num, fontWeight: 600, color: rec.changeSuggested ? amber : mint } }, signed(p.gap)), /* @__PURE__ */ React.createElement("td", { style: { ...cell, color: dim } }, "kcal/day ", p.gap > 0 ? "model is under-counting" : "model is over-counting"))))), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12, padding: "8px 10px", border: `1px solid ${rec.changeSuggested ? amber : line}`, borderRadius: 4, fontSize: 12.5 } }, /* @__PURE__ */ React.createElement("span", { style: { flex: 1, minWidth: 220 } }, offsetMode ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Suggested NEAT offset ", /* @__PURE__ */ React.createElement("b", null, fmt(rec.neatOffset), " kcal"), " \xB1 ", fmt(rec.neatOffsetSd), " (now ", fmt(curValue), ")") : /* @__PURE__ */ React.createElement(React.Fragment, null, "Suggested NEAT factor ", /* @__PURE__ */ React.createElement("b", null, rec.neatFactor, "\xD7"), " \xB1 ", rec.neatFactorSd, " (now ", curValue, "\xD7)"), " ", "\xB7 confidence ", rec.confidence, rec.changeSuggested ? "" : " \xB7 within noise of the current setting"), profile.raceTrainingMode && rtActive ? /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Race Training Mode is using your personal NEAT \u2014 it re-fits on its own (Setup \u2192 Goal).") : /* @__PURE__ */ React.createElement(
       "button",
       {
         disabled: alreadyApplied,
@@ -2858,18 +3024,65 @@
       alreadyApplied ? "Applied" : "Apply"
     )), lr && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 8 } }, "Training-load response (", lr.nWindows, " two-week blocks): non-exercise burn moves ", signed(lr.slopePer100Kcal), lr.slopeSe != null ? ` \xB1 ${fmt(lr.slopeSe)}` : "", " kcal per extra 100 kcal/day of training; the model's EPOC adds ", (_a = lr.appSlopePer100Kcal) != null ? _a : "\u2014", ".", lr.note ? ` ${lr.note}` : lr.slopeSe != null && Math.abs(lr.slopePer100Kcal - (lr.appSlopePer100Kcal || 0)) > 2 * lr.slopeSe ? lr.slopePer100Kcal > (lr.appSlopePer100Kcal || 0) ? " Hard blocks cost more than the EPOC setting allows for \u2014 consider raising EPOC sensitivity." : " You likely move less on big training blocks (NEAT compensation) \u2014 EPOC sensitivity could come down." : " Consistent with the current EPOC setting."), sp && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginTop: 6 } }, "Kalman fit (", sp.span[0], " \u2192 ", sp.span[1], "): expenditure \u2248 ", sp.bmrMultiplier, "\xD7 BMR + ", sp.exerciseMultiplier, "\xD7 workout kcal", sp.identified ? "." : " \u2014 training load didn't vary enough to separate the two reliably; trust the total above, not this split."), audit.notes.map((n, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 11.5, color: amber, marginTop: 6 } }, n)), audit.windows.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: () => setShowWindows((v) => !v), style: { padding: "4px 10px", fontSize: 11.5 } }, showWindows ? "Hide" : "Show", " rolling two-week estimates (", audit.windows.length, ")"), showWindows && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto", marginTop: 8 } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "From"), /* @__PURE__ */ React.createElement("th", null, "Intake"), /* @__PURE__ */ React.createElement("th", null, "kg/wk"), /* @__PURE__ */ React.createElement("th", null, "Burned"), /* @__PURE__ */ React.createElement("th", null, "Workouts"), /* @__PURE__ */ React.createElement("th", null, "Non-ex."), /* @__PURE__ */ React.createElement("th", null, "\xD7 BMR"), /* @__PURE__ */ React.createElement("th", null, "\xB1"))), /* @__PURE__ */ React.createElement("tbody", null, audit.windows.slice().reverse().map((w) => /* @__PURE__ */ React.createElement("tr", { key: w.start }, /* @__PURE__ */ React.createElement("td", null, w.start), /* @__PURE__ */ React.createElement("td", null, fmt(w.meanIntake)), /* @__PURE__ */ React.createElement("td", null, w.rateKgPerWeek >= 0 ? "+" : "", w.rateKgPerWeek), /* @__PURE__ */ React.createElement("td", null, fmt(w.observedTdee)), /* @__PURE__ */ React.createElement("td", null, fmt(w.exerciseKcal)), /* @__PURE__ */ React.createElement("td", null, fmt(w.nonExercise)), /* @__PURE__ */ React.createElement("td", null, w.nonExerciseFactor), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(w.sd)))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Two-week windows are noisy (water and glycogen swings); the pooled number above is the one to act on."))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 8 } }, "These are effective numbers: food that never gets logged, device calories that read high or low, and BMR counted inside workout calories all show up here. That's what the targets need, since they're compared with the same log and devices.")));
   }
-  function ImGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
+  function RtGoalFloorNote({ info, goalLabel, lightDayMaxKcal }) {
     const signed = (v) => `${v >= 0 ? "+" : "\u2212"}${fmt(Math.abs(v))}`;
     const allTraining = info.flooredDays === info.trainingDays;
-    return /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, /* @__PURE__ */ React.createElement("b", null, "Goal masked on ", info.flooredDays, " of ", info.trainingDays, " upcoming training day", info.trainingDays === 1 ? "" : "s", "."), " ", "On ", info.label, ", ", goalLabel.toLowerCase(), " adds ", signed(info.goalKcal), " kcal and trend calibration ", signed(info.trendKcal), " kcal", info.repaidKcal > 0 ? `, and a pre-load repayment takes ${fmt(info.repaidKcal)} kcal` : "", " \u2014 net ", signed(info.netKcal - info.repaidKcal), " kcal, which would put Target below calibrated demand, so IronMan mode's training-day floor pins it to demand instead.", info.goalSign >= 0 && info.trendKcal < 0 ? ` You're already gaining faster than this goal's rate, so the trend correction cancels the surplus; switching maintain \u2194 build won't change those days. On light training days (\u2264 ${fmt(lightDayMaxKcal)} kcal of training) the trend's small deficit still applies.` : info.goalSign < 0 ? " A deficit only lands on rest days in IronMan mode." : "", " ", info.restDays > 0 ? `Rest days (${info.restDays} upcoming) still follow the goal.` : allTraining ? "With no upcoming rest days, the goal currently has no visible effect." : "");
+    return /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, /* @__PURE__ */ React.createElement("b", null, "Goal masked on ", info.flooredDays, " of ", info.trainingDays, " upcoming training day", info.trainingDays === 1 ? "" : "s", "."), " ", "On ", info.label, ", ", goalLabel.toLowerCase(), " adds ", signed(info.goalKcal), " kcal and trend calibration ", signed(info.trendKcal), " kcal", info.repaidKcal > 0 ? `, and a pre-load repayment takes ${fmt(info.repaidKcal)} kcal` : "", " \u2014 net ", signed(info.netKcal - info.repaidKcal), " kcal, which would put Target below your personal demand, so Race Training Mode's training-day floor pins it to demand instead.", info.goalSign >= 0 && info.trendKcal < 0 ? ` You're already gaining faster than this goal's rate, so the trend correction cancels the surplus; switching maintain \u2194 build won't change those days. On light training days (\u2264 ${fmt(lightDayMaxKcal)} kcal of training) the trend's small deficit still applies.` : info.goalSign < 0 ? " A deficit only lands on rest days in Race Training Mode." : "", " ", info.restDays > 0 ? `Rest days (${info.restDays} upcoming) still follow the goal.` : allTraining ? "With no upcoming rest days, the goal currently has no visible effect." : "");
   }
-  function IronmanModeSettings({ profile, setProfile, imCal, imCalibrating, imCalError, onRecalibrate }) {
-    var _a, _b;
-    const on = !!profile.ironmanMode;
-    const eb = imCal && imCal.energyBalance;
-    const sc = imCal && imCal.sessionCost;
-    const gut = parseFloat(profile.imGutCarbGPerH) || IM_DEFAULT_GUT_CARB_G_PER_H;
-    return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 18, paddingTop: 16, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer", fontWeight: 600 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, onChange: (e) => setProfile((p) => ({ ...p, ironmanMode: e.target.checked })) }), "IronMan mode"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 } }, "Uses your own calibrated session costs and NEAT (fitted from your Strava calories and weight trend) instead of the generic MET/NEAT numbers, never lets a training day's target drop below calibrated demand, periodizes carbs by day load, and shows in-session fueling, a recovery prompt, an under-fueling warning and a whole-plan projection."), on && /* @__PURE__ */ React.createElement("div", { style: { marginLeft: 24, marginTop: 10 } }, eb && !eb.insufficient ? /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, fontSize: 11.5, color: dim, lineHeight: 1.7 } }, /* @__PURE__ */ React.createElement("div", null, "Effective NEAT ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.neat, 2), "\xD7"), " BMR (\xB1", fmt(eb.neatSd, 2), ") \xB7 activity scale ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.activityScale, 2), "\xD7"), " (\xB1", fmt(eb.activityScaleSd, 2), ")"), /* @__PURE__ */ React.createElement("div", null, "Fitted maintenance over the window: ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.meanDailyExpenditure), " \xB1 ", fmt(eb.meanDailyExpenditureSd)), " kcal/day"), sc && ["Ride", "Run", "Swim"].map((d) => sc[d] && /* @__PURE__ */ React.createElement("div", { key: d }, d, " kcal/h Z1\u2013Z5: ", [1, 2, 3, 4, 5].map((z) => fmt(sc[d].kcalPerHourByZone[z])).join(" / "))), /* @__PURE__ */ React.createElement("div", null, "Fitted ", imCal.fittedOn || (imCal.fittedAt || "").slice(0, 10), " \xB7 weigh-ins ", ((_b = (_a = imCal.dataWindow) == null ? void 0 : _a.weighIns) == null ? void 0 : _b.join(" \u2192 ")) || "\u2014")) : /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: amber } }, "No calibration yet \u2014 targets stay on the standard model until one is fitted."), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onRecalibrate, disabled: imCalibrating, style: { marginTop: 10, padding: "6px 12px", fontSize: 12 } }, imCalibrating ? "Calibrating\u2026" : eb ? "Recalibrate from latest data" : "Calibrate now"), imCalError && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, fontSize: 11.5, color: coral } }, imCalError), /* @__PURE__ */ React.createElement(Field, { label: `Long-ride gut ceiling \u2014 ${gut} g carb/h` }, /* @__PURE__ */ React.createElement(
+  function RtBurnRateTable({ cal, showFootnote = true }) {
+    const sc = cal.sessionCost || {};
+    const cellStyle = { padding: "3px 8px", textAlign: "right", fontFamily: mono, whiteSpace: "nowrap" };
+    return /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { style: { fontSize: 11.5, borderCollapse: "collapse" } }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", { style: { color: dim } }, /* @__PURE__ */ React.createElement("th", { style: { ...cellStyle, textAlign: "left", fontFamily: "inherit" } }, "kcal/h"), ZONES.map((z) => /* @__PURE__ */ React.createElement("th", { key: z.n, style: { ...cellStyle, fontFamily: "inherit" }, title: `${z.label} \xB7 ${z.hrPct}` }, "Z", z.n)), /* @__PURE__ */ React.createElement("th", { style: { ...cellStyle, textAlign: "left", fontFamily: "inherit" } }, "Max HR"), /* @__PURE__ */ React.createElement("th", { style: { ...cellStyle, fontFamily: "inherit" } }, "Sessions"))), /* @__PURE__ */ React.createElement("tbody", null, ACTIVITY_TYPES.map((t) => sc[t] && /* @__PURE__ */ React.createElement("tr", { key: t }, /* @__PURE__ */ React.createElement("td", { style: { ...cellStyle, textAlign: "left", fontFamily: "inherit" } }, t), [1, 2, 3, 4, 5].map((z) => {
+      const c = sc[t].zones[z] || {};
+      return /* @__PURE__ */ React.createElement(
+        "td",
+        {
+          key: z,
+          style: { ...cellStyle, color: c.ready ? paper : dim, fontWeight: c.ready ? 600 : 400, opacity: c.ready ? 1 : 0.6 },
+          title: `${t} Z${z} (~${c.refHrBpm} bpm avg): ${fmt(c.kcalPerHour)} kcal/h \u2014 ${c.ready ? `in use, ${c.reason}` : `standard estimate in use (${c.reason})`}; ${c.n} session${c.n === 1 ? "" : "s"} in this zone`
+        },
+        fmt(c.kcalPerHour),
+        c.ready ? "" : "*"
+      );
+    }), /* @__PURE__ */ React.createElement("td", { style: { ...cellStyle, textAlign: "left", color: dim }, title: sc[t].maxHr ? sc[t].maxHr.source : "" }, sc[t].maxHr ? `${sc[t].maxHr.bpm} bpm` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { ...cellStyle, color: dim } }, sc[t].n, sc[t].nWithHr < sc[t].n ? ` (${sc[t].nWithHr} HR)` : ""))))), showFootnote && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Bold = accurate enough and in use for planned sessions (Dashboard, Schedule, projection); * = what's been learned so far, not accurate enough yet, so planned sessions there still use the standard estimate (hover for why). Zones are % of each sport's max HR (Z1 <60, Z2 60\u201370, Z3 70\u201380, Z4 80\u201390, Z5 90+), from each session's average HR. Recent sessions count more (half-life ", cal.thresholds ? cal.thresholds.costHalfLifeDays : 120, " days)."));
+  }
+  function RaceTrainingSettings({ profile, setProfile, rtCal, rtCalibrating, rtCalError, onRecalibrate }) {
+    const on = !!profile.raceTrainingMode;
+    const cal = rtCal && rtCal.version === RT_CAL_VERSION ? rtCal : null;
+    const eb = cal && cal.energyBalance;
+    const sc = cal && cal.sessionCost;
+    const active = !!(cal && cal.status && cal.status.active);
+    const gut = getRtGutCarbGPerH(profile);
+    const [hrText, setHrText] = useState(profile.hrMaxBpm ? String(profile.hrMaxBpm) : "");
+    useEffect(() => {
+      setHrText(profile.hrMaxBpm ? String(profile.hrMaxBpm) : "");
+    }, [profile.hrMaxBpm]);
+    const commitHr = () => {
+      const v = parseFloat(hrText);
+      const next = v >= 120 && v <= 230 ? Math.round(v) : "";
+      if (String(next) !== String(profile.hrMaxBpm || "")) setProfile((p) => ({ ...p, hrMaxBpm: next }));
+      setHrText(next ? String(next) : "");
+    };
+    const signed = (v) => `${v >= 0 ? "+" : "\u2212"}${fmt(Math.abs(v))}`;
+    const history = cal ? (cal.history || []).slice(-6).reverse() : [];
+    const cellStyle = { padding: "3px 8px", textAlign: "right", fontFamily: mono, whiteSpace: "nowrap" };
+    return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 18, paddingTop: 16, borderTop: `1px solid ${line}` } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer", fontWeight: 600 } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: on, onChange: (e) => setProfile((p) => ({ ...p, raceTrainingMode: e.target.checked })) }), "Race Training Mode"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6, marginLeft: 24, lineHeight: 1.5 } }, "Learns from your logged activities, food and weigh-ins what each kind of session costs you per hour in each heart-rate zone, and how much you burn outside training (NEAT) and after it (EPOC), re-fitting on its own as new data comes in. Planned sessions are then costed with your own numbers, a training day's target never drops below your personal demand, carbs follow the day's load, and every planned session gets fueling minimums for its effort shape. Each model is only used once it's accurate; until then the standard model fills in, and it switches over by itself."), on && /* @__PURE__ */ React.createElement("div", { style: { marginLeft: 24, marginTop: 10 } }, !cal ? /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: amber } }, rtCalibrating ? "Fitting your models\u2026" : "No models fitted yet.") : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, marginBottom: 8 } }, /* @__PURE__ */ React.createElement("b", { style: { color: active ? mint : amber } }, active ? "Active" : "Learning"), /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, active ? ` \u2014 personal NEAT / EPOC in use since ${cal.status.activeSince}.` : " \u2014 targets use the standard model for now.", " ", "Last fitted ", cal.fittedOn, "; re-fits automatically when your data changes.")), /* @__PURE__ */ React.createElement(RtReadiness, { cal }), eb && !eb.insufficient && /* @__PURE__ */ React.createElement("div", { style: { fontFamily: mono, fontSize: 11.5, color: dim, lineHeight: 1.7, marginTop: 10 } }, /* @__PURE__ */ React.createElement("div", null, "NEAT ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.neat, 2), "\xD7 BMR"), " (\xB1", fmt(eb.neatSd, 2), ") \u2248 ", signed(eb.neatKcalPerDay || 0), " \xB1 ", fmt(eb.neatKcalPerDaySd), " kcal/day above BMR"), /* @__PURE__ */ React.createElement("div", null, "EPOC ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.epocPct, 1), "%"), " of session kcal (\xB1", fmt(eb.epocPctSd, 1), ") \u2248 ", signed(eb.epocKcalPerDay || 0), " kcal/day \xB7 net of device bias"), /* @__PURE__ */ React.createElement("div", null, "Maintenance over the last ", cal.energyBalanceWindow ? `${cal.energyBalanceWindow.start} \u2192 ${cal.energyBalanceWindow.end}` : "window", ": ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, fmt(eb.meanDailyExpenditure), " \xB1 ", fmt(eb.meanDailyExpenditureSd)), " kcal/day")), sc && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(RtBurnRateTable, { cal })), history.length > 1 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 2 } }, "Recent re-fits"), /* @__PURE__ */ React.createElement("table", { style: { fontSize: 11.5, borderCollapse: "collapse", color: dim } }, /* @__PURE__ */ React.createElement("tbody", null, history.map((h) => /* @__PURE__ */ React.createElement("tr", { key: h.date }, /* @__PURE__ */ React.createElement("td", { style: { ...cellStyle, textAlign: "left" } }, h.date), /* @__PURE__ */ React.createElement("td", { style: cellStyle }, h.maintenance ? `${fmt(h.maintenance)} kcal/d` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: cellStyle }, "NEAT ", fmt(h.neat, 2), "\xD7"), /* @__PURE__ */ React.createElement("td", { style: cellStyle }, "EPOC ", h.epocPct !== null && h.epocPct !== void 0 ? `${fmt(h.epocPct, 1)}%` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: cellStyle }, h.readyCells, " cells"), /* @__PURE__ */ React.createElement("td", { style: { ...cellStyle, color: h.active ? mint : amber } }, h.active ? "active" : "learning")))))), (cal.notes || []).map((n, i) => /* @__PURE__ */ React.createElement("div", { key: i, style: { fontSize: 11, color: amber, marginTop: 6 } }, n))), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onRecalibrate, disabled: rtCalibrating, style: { marginTop: 10, padding: "6px 12px", fontSize: 12 } }, rtCalibrating ? "Re-fitting\u2026" : "Re-fit now"), rtCalError && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 6, fontSize: 11.5, color: coral } }, rtCalError), /* @__PURE__ */ React.createElement(Field, { label: "Max heart rate (bpm)" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        className: "inp",
+        type: "number",
+        min: "120",
+        max: "230",
+        value: hrText,
+        placeholder: "auto",
+        onChange: (e) => setHrText(e.target.value),
+        onBlur: commitHr,
+        onKeyDown: (e) => {
+          if (e.key === "Enter") commitHr();
+        },
+        style: { maxWidth: 220 }
+      }
+    ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Sets the heart-rate zones for every sport. Leave blank to use intervals.icu's sport settings or each sport's highest recorded heart rates. Takes effect on the next re-fit.")), /* @__PURE__ */ React.createElement(Field, { label: `Long-session gut ceiling \u2014 ${gut} g carb/h` }, /* @__PURE__ */ React.createElement(
       ConfirmRange,
       {
         min: "40",
@@ -2877,19 +3090,19 @@
         step: "5",
         value: gut,
         format: (v) => `${v} g/h`,
-        onCommit: (v) => setProfile((p) => ({ ...p, imGutCarbGPerH: v }))
+        onCommit: (v) => setProfile((p) => ({ ...p, rtGutCarbGPerH: v }))
       }
-    ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "What your gut is currently trained to absorb on rides \u22653h; used only when a planned session has no ", /* @__PURE__ */ React.createElement("code", null, "fuel"), " of its own. Build toward 90\u2013110 g/h over the block (glucose:fructose mixes), practising in training first.")), /* @__PURE__ */ React.createElement(Field, { label: `Light training day \u2014 \u2264 ${fmt(getImLightDayMaxKcal(profile))} kcal` }, /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "What your gut is currently trained to absorb in long or race-specific sessions (runs are capped at 75 g/h); used when a planned session has no ", /* @__PURE__ */ React.createElement("code", null, "fuel"), " of its own. Build toward 90\u2013110 g/h over the block (glucose:fructose mixes), practising in training first.")), /* @__PURE__ */ React.createElement(Field, { label: `Light training day \u2014 \u2264 ${fmt(getRtLightDayMaxKcal(profile))} kcal` }, /* @__PURE__ */ React.createElement(
       ConfirmRange,
       {
-        min: IM_LIGHT_DAY_MIN_KCAL,
-        max: IM_LIGHT_DAY_MAX_KCAL,
+        min: RT_LIGHT_DAY_MIN_KCAL,
+        max: RT_LIGHT_DAY_MAX_KCAL,
         step: "50",
-        value: getImLightDayMaxKcal(profile),
+        value: getRtLightDayMaxKcal(profile),
         format: (v) => `\u2264 ${v} kcal`,
-        onCommit: (v) => setProfile((p) => ({ ...p, imLightDayMaxKcal: parseFloat(v) }))
+        onCommit: (v) => setProfile((p) => ({ ...p, rtLightDayMaxKcal: parseFloat(v) }))
       }
-    ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "A training day whose predicted session calories (calibrated) are at or below this counts as light: the training-day floor still holds, but the trend's slow pull-down (when gaining faster than the goal) is let through instead of waiting for a rest day. Pre-load and race carb-load days never count as light."))));
+    ), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "A training day whose predicted session calories are at or below this counts as light: the training-day floor still holds, but the trend's slow pull-down (when gaining faster than the goal) is let through instead of waiting for a rest day. Pre-load and race carb-load days never count as light."))));
   }
   function ImportTab({ onFile, csvPreview, colMap, setColMap, onImport, nutrition, onSaveManualDay, onDeleteDay, weightLog, onSaveWeight, onDeleteWeight, importError, importNotice, units, stravaData, intervalsData, kcalOverrides }) {
     const [dragOver, setDragOver] = useState(false);
@@ -3034,7 +3247,7 @@
         placeholder: "Filter by date, name or type\u2026",
         style: { marginBottom: 12, maxWidth: 320 }
       }
-    ), shown.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Date"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Activity"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Type"), /* @__PURE__ */ React.createElement("th", null, "Duration"), /* @__PURE__ */ React.createElement("th", null, "kcal"), /* @__PURE__ */ React.createElement("th", null, "IF"))), /* @__PURE__ */ React.createElement("tbody", null, shown.map((r) => /* @__PURE__ */ React.createElement("tr", { key: r.key, style: r.superseded ? { opacity: 0.45 } : void 0, title: r.superseded ? "Superseded by Strava data for this day" : void 0 }, /* @__PURE__ */ React.createElement("td", { style: { whiteSpace: "nowrap" } }, r.date, /* @__PURE__ */ React.createElement(ProviderBadge, { provider: r.provider })), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, r.name), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", color: dim } }, r.type), /* @__PURE__ */ React.createElement("td", null, r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.override !== null ? /* @__PURE__ */ React.createElement("span", { title: `Overridden \u2014 device reported ${fmt(r.kcal)} kcal (used in IronMan mode)` }, fmt(r.override), "*") : r.kcal ? fmt(r.kcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.IF, 2))))))), rows.length > 0 && shown.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No activities match \u201C", filter.trim(), "\u201D."));
+    ), shown.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Date"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Activity"), /* @__PURE__ */ React.createElement("th", { style: { textAlign: "left" } }, "Type"), /* @__PURE__ */ React.createElement("th", null, "Duration"), /* @__PURE__ */ React.createElement("th", null, "kcal"), /* @__PURE__ */ React.createElement("th", null, "IF"))), /* @__PURE__ */ React.createElement("tbody", null, shown.map((r) => /* @__PURE__ */ React.createElement("tr", { key: r.key, style: r.superseded ? { opacity: 0.45 } : void 0, title: r.superseded ? "Superseded by Strava data for this day" : void 0 }, /* @__PURE__ */ React.createElement("td", { style: { whiteSpace: "nowrap" } }, r.date, /* @__PURE__ */ React.createElement(ProviderBadge, { provider: r.provider })), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, r.name), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left", color: dim } }, r.type), /* @__PURE__ */ React.createElement("td", null, r.durationMin ? `${Math.floor(r.durationMin / 60)}:${String(r.durationMin % 60).padStart(2, "0")}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: amber } }, r.override !== null ? /* @__PURE__ */ React.createElement("span", { title: `Overridden \u2014 device reported ${fmt(r.kcal)} kcal (used in Race Training Mode once its models are active)` }, fmt(r.override), "*") : r.kcal ? fmt(r.kcal) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(r.IF, 2))))))), rows.length > 0 && shown.length === 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "No activities match \u201C", filter.trim(), "\u201D."));
   }
   function ProviderBadge({ provider }) {
     const isStrava = provider === "strava";
@@ -3276,6 +3489,8 @@
       // "" = not specified
       followsId: "",
       // "" = own start time; else the link id of the session this one starts right after
+      stackOnActuals: false,
+      // count its estimate on top of the day's synced workouts until it's matched (see dailyRows)
       raceDate: toLocalISODate(/* @__PURE__ */ new Date()),
       taperEnabled: true,
       taperDays: String(DEFAULT_TAPER_DAYS),
@@ -3310,6 +3525,7 @@
       startTime: form.kind !== "race" && form.followsId ? null : normalizeStartTime(form.startTime)
     };
     if (form.kind !== "race" && form.followsId) base.followsId = form.followsId;
+    if (form.kind !== "race" && form.stackOnActuals) base.stackOnActuals = true;
     if (form.kind === "race") {
       return {
         kind: "race",
@@ -3339,7 +3555,8 @@
       notes: s.notes || "",
       sourceActivity: s.sourceActivity || null,
       startTime: normalizeStartTime(s.startTime) || "",
-      followsId: s.kind !== "race" && s.followsId ? s.followsId : ""
+      followsId: s.kind !== "race" && s.followsId ? s.followsId : "",
+      stackOnActuals: s.kind !== "race" && s.stackOnActuals === true
     };
     if (s.kind === "race") {
       return {
@@ -3463,10 +3680,14 @@
     saveLabel = null,
     weekStart = 0,
     schedule = [],
-    editingId = null
+    editingId = null,
+    rt = null,
+    weightKg = null,
+    matchedRates = null
   }) {
     var _a;
     const [form, setForm] = useState(initialForm);
+    const zoneRates = rt ? zoneBurnRates(normalizeActivityType(form.activityType), weightKg, matchedRates, rt) : null;
     const [error, setError] = useState(null);
     function applySourceActivity(key) {
       const src = activityLibrary.find((a) => a.key === key);
@@ -3546,8 +3767,14 @@
         style: form.zone === z.n ? { flex: 1, padding: "9px 6px", borderRadius: 4, fontWeight: 700, fontSize: 12, cursor: "pointer", border: "none", background: cyan, color: ink } : { flex: 1, padding: "9px 6px", borderRadius: 4, fontWeight: 600, fontSize: 12, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }
       },
       "Z",
-      z.n
-    ))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, ZONES[form.zone - 1].label, " \xB7 ", ZONES[form.zone - 1].hrPct)), form.kind === "race" ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 14, marginTop: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Race date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.raceDate, onChange: (e) => setForm((f) => ({ ...f, raceDate: e.target.value })) }))), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Taper starts (days before race)" }, /* @__PURE__ */ React.createElement(
+      z.n,
+      zoneRates && zoneRates[z.n - 1].rate > 0 && /* @__PURE__ */ React.createElement("span", { style: { display: "block", fontFamily: mono, fontSize: 10, fontWeight: zoneRates[z.n - 1].personalized ? 700 : 400, opacity: zoneRates[z.n - 1].personalized ? 1 : 0.7 } }, fmt(zoneRates[z.n - 1].rate), zoneRates[z.n - 1].personalized ? "" : "*")
+    ))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, ZONES[form.zone - 1].label, " \xB7 ", ZONES[form.zone - 1].hrPct), zoneRates && (() => {
+      const zr = zoneRates[(parseInt(form.zone, 10) || 2) - 1];
+      const mins = parseFloat(form.durationMin);
+      const src = form.sourceActivity;
+      return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 2 } }, src ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Costed from the picked activity (", fmt(src.kcal / src.durationMin * 60), " kcal/h).") : /* @__PURE__ */ React.createElement(React.Fragment, null, "kcal/h per zone for ", normalizeActivityType(form.activityType), " as planned sessions are costed (bold = your personal rate, * = standard estimate", zr.cell && !zr.personalized ? `; your Z${zr.zone} rate is still learning: ${zr.cell.reason}` : "", ").", mins > 0 && zr.rate > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, " This session: ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "~", fmt(zr.rate * mins / 60), " kcal"), ".")));
+    })()), form.kind === "race" ? /* @__PURE__ */ React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 14, marginTop: 14, alignItems: "end" } }, /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Race date" }, /* @__PURE__ */ React.createElement("input", { className: "inp", type: "date", value: form.raceDate, onChange: (e) => setForm((f) => ({ ...f, raceDate: e.target.value })) }))), /* @__PURE__ */ React.createElement("div", { style: { flex: "1 1 150px" } }, /* @__PURE__ */ React.createElement(Field, { label: "Taper starts (days before race)" }, /* @__PURE__ */ React.createElement(
       "input",
       {
         className: "inp",
@@ -3643,7 +3870,7 @@
         style: { padding: "6px 10px", fontSize: 12 }
       },
       "Clear (not specified)"
-    ) : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Not specified \u2014 exported to calendars as an all-day event")))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
+    ) : /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim } }, "Not specified \u2014 exported to calendars as an all-day event")))), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement(Field, { label: "Notes (optional)" }, /* @__PURE__ */ React.createElement("input", { className: "inp", value: form.notes, onChange: (e) => setForm((f) => ({ ...f, notes: e.target.value })), placeholder: form.kind === "race" ? "e.g. Boston Marathon" : "e.g. track intervals" }))), form.kind !== "race" && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("label", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" } }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: !!form.stackOnActuals, onChange: (e) => setForm((f) => ({ ...f, stackOnActuals: e.target.checked })) }), "Count it before it's synced, on top of the day's other workouts"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4, marginLeft: 24, lineHeight: 1.5 } }, "Once any workout has synced for a day, the dashboard normally counts only what's synced, so a later session that day isn't in the day's burn or targets until it's uploaded. With this on, until an activity is matched to this session its estimate is added on top. Applies to today and later only: on a past day a session that was never matched just didn't happen.")), form.kind === "recurring" && form.skipDates && form.skipDates.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 11.5, color: dim, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 } }, "Skipped days:", form.skipDates.slice().sort().map((d) => /* @__PURE__ */ React.createElement("span", { key: d, style: { display: "inline-flex", alignItems: "center", gap: 4, border: `1px solid ${line}`, borderRadius: 3, padding: "1px 6px", fontFamily: mono } }, d, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -3667,6 +3894,7 @@
     setProfile,
     weightLog,
     matchedKcalRates,
+    rtCal = null,
     // Training designer embedding: show just this one week (the first day of a week, per profile.weekStart) in
     // Week view, without the view switcher / week navigation / list button,
     // and outline the occurrences whose `${id}@${date}` is in highlightKeys.
@@ -3698,6 +3926,7 @@
     const [scrollTodayTick, setScrollTodayTick] = useState(0);
     const showActual = profile.scheduleShowActual !== false;
     const showCalories = profile.scheduleShowCalories !== false;
+    const rt = rtModel(profile, rtCal);
     const activityLibrary = useMemo(
       () => getActivityLibrary(stravaData, intervalsData),
       [stravaData, intervalsData]
@@ -3745,7 +3974,9 @@
       const dayActuals = actualsByDate[key] || [];
       const { pairs, extras } = matchDayActivities(plannedItems, dayActuals, matchOverrides[key]);
       const weightForDay = (_a = weightLog[key]) != null ? _a : parseFloat(profile.weightKg) || null;
-      const expectedKcal = plannedItems.reduce((sum, p) => sum + estimatePlannedKcal(p, p.durationMin, weightForDay, matchedKcalRates), 0);
+      const costs = plannedItems.map((p) => plannedSessionCost(p, p.durationMin, weightForDay, matchedKcalRates, rt));
+      const expectedKcal = costs.reduce((sum, c) => sum + c.kcal, 0);
+      const expectedPersonal = costs.filter((c) => c.personalized).length;
       const actualKcal = dayActuals.reduce((sum, a) => sum + a.kcal, 0);
       calendarDays.push({
         key,
@@ -3758,7 +3989,9 @@
         extras,
         dayActuals,
         expectedKcal,
-        actualKcal
+        actualKcal,
+        expectedPersonal,
+        expectedCount: costs.length
       });
     }
     const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
@@ -3822,7 +4055,7 @@
         checked: showCalories,
         onChange: (e) => setProfile((p) => ({ ...p, scheduleShowCalories: e.target.checked }))
       }
-    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " tapering"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned")), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
+    ), "Show expected/actual calories burned")), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement("span", null, embedded ? "Outlined = in the designer selection" : rangeLabel, " \xB7 hover a day for ", /* @__PURE__ */ React.createElement("b", { style: { color: paper } }, "+"), " to add, a session for ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trash, size: 10, color: coral }), " to remove, click a session to edit"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: amber }), " pre-loads the day before"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 10, color: lavender }), " tapering"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 10, color: gold }), " carb-loading"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.trophy, size: 10, color: gold }), " race day"), showActual && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, "solid = planned, outline = actual ", /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 10, color: mint }), " matched"), /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.pencil, size: 10, color: dim }), " correct a match")), showCalories && /* @__PURE__ */ React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 4 } }, /* @__PURE__ */ React.createElement("span", { style: { color: cyan } }, "expected"), " / ", /* @__PURE__ */ React.createElement("span", { style: { color: amber } }, "actual"), " kcal burned", rt && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 expected uses your personal burn rates where they're accurate"))), isWeekView && !embedded && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: 10, marginBottom: 12 } }, /* @__PURE__ */ React.createElement(
       "button",
       {
         className: "btn-ghost",
@@ -3939,6 +4172,7 @@
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-text" }, planned.after && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, "\u21B3 "), planned.startTime && /* @__PURE__ */ React.createElement("span", { className: "cal-chip-time" }, planned.startTime, " "), planned.activityType, " Z", planned.zone, " \xB7 ", planned.durationMin, "m"),
             /* @__PURE__ */ React.createElement("span", { className: "cal-chip-emoji" }, ACTIVITY_EMOJI[planned.activityType] || "\u{1F3AF}"),
             isPreloadWorthy(planned) && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 9, color: ink }),
+            planned.stackOnActuals && /* @__PURE__ */ React.createElement("span", { title: "Counted on the dashboard before it syncs, on top of the day's other workouts", style: { display: "flex" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.plus, size: 9, color: ink })),
             isGroup && /* @__PURE__ */ React.createElement(Icon, { path: ICONS.link, size: 8, color: ink })
           );
         }
@@ -4028,7 +4262,7 @@
           showCalories && (day.expectedKcal > 0 || day.actualKcal > 0) && /* @__PURE__ */ React.createElement(
             "div",
             {
-              title: `Expected ${Math.round(day.expectedKcal)} kcal \xB7 Actual ${Math.round(day.actualKcal)} kcal burned`,
+              title: `Expected ${Math.round(day.expectedKcal)} kcal${rt && day.expectedCount ? ` (your personal burn rates for ${day.expectedPersonal} of ${day.expectedCount} session${day.expectedCount === 1 ? "" : "s"})` : ""} \xB7 Actual ${Math.round(day.actualKcal)} kcal burned`,
               style: {
                 borderBottom: `1px solid ${line}`,
                 paddingBottom: 4,
@@ -4162,6 +4396,9 @@
           isEdit: !!editor.id,
           activityLibrary,
           weekStart: ws,
+          rt,
+          weightKg: parseFloat(profile.weightKg) || null,
+          matchedRates: matchedKcalRates,
           schedule,
           editingId: editor.id,
           onSave: saveEditor,
@@ -4279,7 +4516,8 @@
     profile,
     setProfile,
     weightLog,
-    matchedKcalRates
+    matchedKcalRates,
+    rtCal = null
   }) {
     const todayKey = toLocalISODate(/* @__PURE__ */ new Date());
     const ws = getWeekStart(profile);
@@ -4708,6 +4946,7 @@
         setProfile,
         weightLog,
         matchedKcalRates,
+        rtCal,
         embedWeekStart: selFrom,
         highlightKeys: isActual ? null : selectedKeys
       }
@@ -4718,6 +4957,9 @@
         isEdit: false,
         activityLibrary,
         schedule,
+        rt: rtModel(profile, rtCal),
+        weightKg: parseFloat(profile.weightKg) || null,
+        matchedRates: matchedKcalRates,
         allowedKinds: ["recurring"],
         requireEndDate: true,
         saveLabel: "Add sessions",
@@ -4753,7 +4995,7 @@
       running ? "Syncing\u2026" : "Sync now"
     ), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, fontFamily: mono, color: dim } }, connected.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.name, style: { display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: s.error ? ICONS.warn : ICONS.check, size: 11, color: s.error ? coral : mint }), s.name, " \xB7 ", fmtTime(s.lastSynced)))), !running && finishedAt && errors.length === 0 && connected.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 12, color: mint, display: "flex", alignItems: "center", gap: 5 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.check, size: 12, color: mint }), " Synced"), missing.length > 0 && /* @__PURE__ */ React.createElement("span", { style: { fontSize: 11.5, color: dim, marginLeft: "auto" } }, "Not connected: ", missing.map((s) => s.name).join(", "), " \xB7", " ", /* @__PURE__ */ React.createElement("button", { onClick: onOpenSetup, style: { background: "none", border: "none", padding: 0, color: cyan, cursor: "pointer", fontSize: 11.5 } }, "Setup"))), errors.map((s) => /* @__PURE__ */ React.createElement(Banner, { key: s.name, kind: "error" }, s.name, ": ", s.error)));
   }
-  function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, ironmanStatus, imProjection, imProjectionError, imMissingCalibration }) {
+  function DashboardTab({ rows, summary, bmr, fuelingByTier, goalParams, trendCorrection, trendCalibration, proteinGPerKg, weightGoalStatus, targetWeightKg, units, targetWindowDays, rtStatus, rtProjection, rtProjectionError, rtCalibrating, rtCalError, onRtRecalibrate }) {
     var _a;
     const wUnit = weightUnitLabel(units);
     const [visibleMacros, setVisibleMacros] = useState({ carbs: false, protein: false, fat: false });
@@ -4814,7 +5056,7 @@
       // viewport, since "auto" tracks size to their content's min-content
       // width. That silently broke the page's centering only while Dashboard
       // was open, since it's the only tab with fixed-width content this wide.
-      /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "minmax(0, 1fr)" } }, (summary.trainingMissingDays > 0 || summary.nutritionMissingDays > 0) && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: "rgba(232,163,61,0.1)", border: `1px solid ${amber}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 16, color: amber }), /* @__PURE__ */ React.createElement("div", null, summary.trainingMissingDays > 0 && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, summary.trainingMissingDays), " day", summary.trainingMissingDays === 1 ? "" : "s", " with no training data synced yet (demand is a floor, not the full picture)."), summary.nutritionMissingDays > 0 && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, summary.nutritionMissingDays), " day", summary.nutritionMissingDays === 1 ? "" : "s", " with no nutrition logged."))), imMissingCalibration && /* @__PURE__ */ React.createElement(Banner, { kind: "warning" }, "IronMan mode is on but no calibration has been fitted yet \u2014 Setup \u2192 Goal \u2192 ", /* @__PURE__ */ React.createElement("b", null, "Calibrate now"), ". Until then targets use the standard model."), ironmanStatus && /* @__PURE__ */ React.createElement(IronmanPanel, { status: ironmanStatus, units }), goalParams.sign !== 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: "rgba(79,209,217,0.08)", border: `1px solid ${cyan}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 16, color: cyan }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, goalParams.label), " at ", goalParams.ratePct, "%/week.", trendCalibration && trendCorrection && !trendCorrection.insufficient && /* @__PURE__ */ React.createElement(React.Fragment, null, " Trend calibration is live: ", trendCorrection.correctionKcal >= 0 ? "+" : "", fmt(trendCorrection.correctionKcal), " kcal/day applied based on your actual ", fmt(kgToDisplay(trendCorrection.actualWeeklyRateKg, units), 2), " ", wUnit, "/wk trend."), trendCalibration && trendCorrection && trendCorrection.insufficient && /* @__PURE__ */ React.createElement(React.Fragment, null, " Log weight for ~10+ days to enable trend-based calibration (", trendCorrection.n, " logged so far)."))), weightGoalStatus && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: SEVERITY_BG[weightGoalStatus.severity], border: `1px solid ${SEVERITY_COLOR[weightGoalStatus.severity]}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 16, color: SEVERITY_COLOR[weightGoalStatus.severity] }), /* @__PURE__ */ React.createElement("div", null, formatWeightGoalMessage(weightGoalStatus, units))), !summary.noIntake && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 } }, /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. daily target", value: `${fmt(summary.avgTarget)} kcal`, color: cyan }), /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. daily intake", value: `${fmt(summary.avgIntake)} kcal`, color: paper }), /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. gap", value: `${summary.avgGap >= 0 ? "+" : ""}${fmt(summary.avgGap)} kcal`, color: summary.avgGap < -200 ? coral : summary.avgGap > 200 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Off-target days", value: `${summary.deficitDays} / ${summary.trackedDays}`, color: summary.deficitDays > summary.trackedDays / 3 ? coral : dim })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 16px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, position: "relative" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Target vs. intake"), /* @__PURE__ */ React.createElement(
+      /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 20, gridTemplateColumns: "minmax(0, 1fr)" } }, (summary.trainingMissingDays > 0 || summary.nutritionMissingDays > 0) && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: "rgba(232,163,61,0.1)", border: `1px solid ${amber}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 16, color: amber }), /* @__PURE__ */ React.createElement("div", null, summary.trainingMissingDays > 0 && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, summary.trainingMissingDays), " day", summary.trainingMissingDays === 1 ? "" : "s", " with no training data synced yet (demand is a floor, not the full picture)."), summary.nutritionMissingDays > 0 && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, summary.nutritionMissingDays), " day", summary.nutritionMissingDays === 1 ? "" : "s", " with no nutrition logged."))), rtStatus && /* @__PURE__ */ React.createElement(RaceTrainingPanel, { status: rtStatus, units, calibrating: rtCalibrating, calError: rtCalError, onRecalibrate: onRtRecalibrate }), goalParams.sign !== 0 && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: "rgba(79,209,217,0.08)", border: `1px solid ${cyan}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.gauge, size: 16, color: cyan }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("b", null, goalParams.label), " at ", goalParams.ratePct, "%/week.", trendCalibration && trendCorrection && !trendCorrection.insufficient && /* @__PURE__ */ React.createElement(React.Fragment, null, " Trend calibration is live: ", trendCorrection.correctionKcal >= 0 ? "+" : "", fmt(trendCorrection.correctionKcal), " kcal/day applied based on your actual ", fmt(kgToDisplay(trendCorrection.actualWeeklyRateKg, units), 2), " ", wUnit, "/wk trend."), trendCalibration && trendCorrection && trendCorrection.insufficient && /* @__PURE__ */ React.createElement(React.Fragment, null, " Log weight for ~10+ days to enable trend-based calibration (", trendCorrection.n, " logged so far)."))), weightGoalStatus && /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 8, background: SEVERITY_BG[weightGoalStatus.severity], border: `1px solid ${SEVERITY_COLOR[weightGoalStatus.severity]}`, borderRadius: 6, padding: "12px 16px", fontSize: 12.5, alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.warn, size: 16, color: SEVERITY_COLOR[weightGoalStatus.severity] }), /* @__PURE__ */ React.createElement("div", null, formatWeightGoalMessage(weightGoalStatus, units))), !summary.noIntake && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 } }, /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. daily target", value: `${fmt(summary.avgTarget)} kcal`, color: cyan }), /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. daily intake", value: `${fmt(summary.avgIntake)} kcal`, color: paper }), /* @__PURE__ */ React.createElement(StatCard, { label: "Avg. gap", value: `${summary.avgGap >= 0 ? "+" : ""}${fmt(summary.avgGap)} kcal`, color: summary.avgGap < -200 ? coral : summary.avgGap > 200 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Off-target days", value: `${summary.deficitDays} / ${summary.trackedDays}`, color: summary.deficitDays > summary.trackedDays / 3 ? coral : dim })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 16px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, position: "relative" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Target vs. intake"), /* @__PURE__ */ React.createElement(
         "button",
         {
           onClick: () => setShowInfoPopout((v) => !v),
@@ -4837,7 +5079,7 @@
           style: showFuelingRef ? { padding: "5px 11px", borderRadius: 20, fontWeight: 700, fontSize: 11.5, cursor: "pointer", border: "none", background: amber, color: ink } : { padding: "5px 11px", borderRadius: 20, fontWeight: 600, fontSize: 11.5, cursor: "pointer", border: `1px solid ${line}`, background: "transparent", color: dim }
         },
         "Fueling ref"
-      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(TargetStackTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(CustomTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), (imProjection || imProjectionError) && /* @__PURE__ */ React.createElement(IronmanProjection, { projection: imProjection, error: imProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
+      ))), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 280, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), (visibleMacros.carbs || visibleMacros.protein || visibleMacros.fat) && /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "grams", orientation: "right", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false, label: { value: "grams", angle: 90, position: "insideRight", fill: dim, fontSize: 10 } }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(TargetStackTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "demand", name: "Modeled TDEE (kcal)", fill: panel2, stroke: line, strokeWidth: 1, radius: [2, 2, 0, 0] }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "target", name: "Target (kcal)", stroke: cyan, strokeWidth: 2, dot: false, strokeDasharray: goalParams.sign !== 0 ? "5 3" : void 0, connectNulls: true }), /* @__PURE__ */ React.createElement(Line, { yAxisId: "kcal", type: "monotone", dataKey: "intake", name: "Intake (kcal)", stroke: amber, strokeWidth: 2.2, dot: { r: 2.5, fill: amber }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbs", name: "Carbs actual (g)", stroke: mint, strokeWidth: 2, dot: { r: 2, fill: mint }, connectNulls: true }), visibleMacros.carbs && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "carbTargetG", name: "Carbs target (g)", stroke: mint, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "protein", name: "Protein actual (g)", stroke: lavender, strokeWidth: 2, dot: { r: 2, fill: lavender }, connectNulls: true }), visibleMacros.protein && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "proteinTargetG", name: "Protein target (g)", stroke: lavender, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fat", name: "Fat actual (g)", stroke: gold, strokeWidth: 2, dot: { r: 2, fill: gold }, connectNulls: true }), visibleMacros.fat && /* @__PURE__ */ React.createElement(Line, { yAxisId: "grams", type: "monotone", dataKey: "fatTargetG", name: "Fat target (g)", stroke: gold, strokeWidth: 1.5, strokeDasharray: "4 3", dot: false, connectNulls: true })))), showFuelingRef && /* @__PURE__ */ React.createElement(FuelingReferencePanel, { fuelingByTier })), /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, padding: "0 4px" } }, "Daily gap (intake \u2212 target)"), /* @__PURE__ */ React.createElement("div", { ref: registerChartScroll, onScroll: syncChartScroll, style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement("div", { style: { width: chartWidth, margin: "0 auto" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width: chartWidth, height: 200, data: rows, margin: { top: 4, right: 12, left: -14, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { y: 0, stroke: dim }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(CustomTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { dataKey: "gap", name: "Gap (kcal)", radius: [2, 2, 2, 2] }, rows.map((r, i) => /* @__PURE__ */ React.createElement(Cell, { key: i, fill: r.gap === null ? line : r.gap < -200 ? coral : r.gap > 200 ? amber : mint }))))))), (rtProjection || rtProjectionError) && /* @__PURE__ */ React.createElement(RaceTrainingProjection, { projection: rtProjection, error: rtProjectionError }), hasWeight && /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 8px" } }, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 12, padding: "0 4px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14 } }, "Body weight"), /* @__PURE__ */ React.createElement("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, [["actual", "Actual", dim], ["rollingAvg", "7-day avg", cyan], ...targetWeightKg !== null ? [["target", "Target", gold]] : []].map(([key, label, color]) => /* @__PURE__ */ React.createElement(
         "button",
         {
           key,
@@ -4850,8 +5092,15 @@
         return /* @__PURE__ */ React.createElement("tr", { key: r.date }, /* @__PURE__ */ React.createElement("td", null, r.label), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, /* @__PURE__ */ React.createElement("span", { style: { display: "inline-flex", gap: 5 } }, /* @__PURE__ */ React.createElement(
           "span",
           {
-            title: r.trainingMissing ? "No training data synced for this day" : r.source === "strava" ? "Training data from Strava" : r.source === "intervals" ? "Training data from intervals.icu (fallback)" : r.source === "planned" ? "Estimated from your training schedule \u2014 replaced automatically once synced" : "No training expected",
-            style: { width: 7, height: 7, borderRadius: "50%", background: r.trainingMissing ? coral : r.source === "planned" ? cyan : r.source ? mint : line, display: "inline-block" }
+            title: r.trainingMissing ? "No training data synced for this day" : r.stackedKcal > 0 ? `Training data from ${r.source === "intervals" ? "intervals.icu" : "Strava"}, plus ${r.stackedSessions.map((x) => `${x.activityType} ${x.durationMin}m`).join(", ")} still planned (~${fmt(r.stackedKcal)} kcal) \u2014 replaced automatically once synced` : r.source === "strava" ? "Training data from Strava" : r.source === "intervals" ? "Training data from intervals.icu (fallback)" : r.source === "planned" ? "Estimated from your training schedule \u2014 replaced automatically once synced" : "No training expected",
+            style: {
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              background: r.trainingMissing ? coral : r.source === "planned" ? cyan : r.source ? mint : line,
+              display: "inline-block",
+              ...r.stackedKcal > 0 ? { boxShadow: `0 0 0 2px ${cyan}` } : null
+            }
           }
         ), /* @__PURE__ */ React.createElement(
           "span",
@@ -4869,15 +5118,47 @@
       }))))))
     );
   }
-  function IronmanPanel({ status, units }) {
-    const { today, trend, weightKg } = status;
+  function rtZoneList(zones) {
+    const z = [...zones].sort((a, b) => a - b);
+    const parts = [];
+    for (let i = 0; i < z.length; i++) {
+      let j = i;
+      while (j + 1 < z.length && z[j + 1] === z[j] + 1) j++;
+      parts.push(j > i ? `Z${z[i]}\u2013Z${z[j]}` : `Z${z[i]}`);
+      i = j;
+    }
+    return parts.join(", ");
+  }
+  function RtReadiness({ cal, compact }) {
+    const eb = cal.energyBalance || {};
+    const r = eb.readiness || { requirements: [], progress: 0 };
+    const sc = cal.sessionCost || {};
+    const readyTypes = ACTIVITY_TYPES.filter((t) => sc[t] && sc[t].readyZones && sc[t].readyZones.length);
+    const learningTypes = ACTIVITY_TYPES.filter((t) => sc[t] && sc[t].n > 0 && !(sc[t].readyZones || []).length);
+    const pct = Math.round((r.progress || 0) * 100);
+    return /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, lineHeight: 1.6 } }, !(cal.status && cal.status.active) && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginBottom: 6 } }, /* @__PURE__ */ React.createElement("span", { style: { flexShrink: 0 } }, "NEAT / EPOC model"), /* @__PURE__ */ React.createElement("div", { style: { flex: 1, height: 6, background: panel2, border: `1px solid ${line}`, borderRadius: 3, overflow: "hidden", minWidth: 80 } }, /* @__PURE__ */ React.createElement("div", { style: { width: `${pct}%`, height: "100%", background: pct >= 100 ? mint : amber } })), /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, color: dim } }, pct, "%")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 2, marginBottom: 8 } }, r.requirements.map((q) => /* @__PURE__ */ React.createElement("div", { key: q.key, style: { display: "flex", gap: 8, color: q.ok ? dim : paper, fontSize: 12 } }, /* @__PURE__ */ React.createElement("span", { style: { color: q.ok ? mint : amber, width: 12 } }, q.ok ? "\u2713" : "\u25CB"), /* @__PURE__ */ React.createElement("span", null, q.key === "precision" ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Daily expenditure pinned to \xB1", q.have !== null && q.have !== void 0 ? fmt(q.have) : "\u2014", " kcal (needs \xB1", fmt(q.need), " or better)") : q.key === "logging" ? /* @__PURE__ */ React.createElement(React.Fragment, null, fmt(q.have), "% of days food-logged (needs ", q.need, "%)") : /* @__PURE__ */ React.createElement(React.Fragment, null, fmt(q.have), " ", q.label, " (needs ", q.need, ")")))))), /* @__PURE__ */ React.createElement("div", { style: { color: dim, fontSize: 12 } }, "Personal session costs in use:", " ", readyTypes.length ? readyTypes.map((t) => /* @__PURE__ */ React.createElement("span", { key: t, style: { color: paper } }, t, " ", rtZoneList(sc[t].readyZones))).reduce((acc, el, i) => i ? [...acc, " \xB7 ", el] : [el], []) : /* @__PURE__ */ React.createElement("span", null, "none yet"), !compact && learningTypes.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, " \xB7 still learning ", learningTypes.map((t) => `${t} (${sc[t].n} session${sc[t].n === 1 ? "" : "s"}${sc[t].nWithHr < sc[t].n ? `, ${sc[t].nWithHr} with HR` : ""})`).join(", ")), ". Other sessions use the standard estimate."));
+  }
+  function RtBurnRatesToggle({ cal }) {
+    const [open, setOpen] = useState(() => localStorage.getItem("rt-burn-rates-open") === "1");
+    const toggle = () => setOpen((v) => {
+      localStorage.setItem("rt-burn-rates-open", v ? "0" : "1");
+      return !v;
+    });
+    const sc = cal.sessionCost || {};
+    const inUse = ACTIVITY_TYPES.reduce((n, t) => n + (sc[t] && sc[t].readyZones || []).length, 0);
+    return /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: toggle, style: { padding: "4px 10px", fontSize: 11.5 } }, open ? "Hide" : "Show", " your burn rates by sport and heart-rate zone (", inUse, " of ", ACTIVITY_TYPES.length * 5, " in use)"), open && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 8 } }, /* @__PURE__ */ React.createElement(RtBurnRateTable, { cal })));
+  }
+  function RaceTrainingPanel({ status, units, calibrating, calError, onRecalibrate }) {
+    const { today, trend, weightKg, cal, active } = status;
     const wUnit = weightUnitLabel(units);
-    const fuelDays = status.upcoming.filter((r) => r.imSessionFuel && r.imSessionFuel.length);
+    const efforts = status.upcoming.flatMap((r) => (r.rtFueling || []).map((e, i) => ({ ...e, day: r, i })));
     const recover = status.recentKey;
     const behind = status.remainingKcal;
-    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 20, borderColor: status.underfueled || status.weightFalling ? coral : line } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, display: "flex", alignItems: "center", gap: 7 } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 15, color: gold }), " IronMan mode"), (status.underfueled || status.weightFalling) && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8, marginBottom: 14 } }, status.underfueled && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, /* @__PURE__ */ React.createElement("b", null, "Under-fueling:"), " last ", status.nDays, " days averaged ", fmt(status.avgIntake), " kcal vs ", fmt(status.avgDemand), " calibrated demand \u2014 ", /* @__PURE__ */ React.createElement("b", null, fmt(-status.rollingGap), " kcal/day short"), ". Sustained, this is what costs sleep and recovery; close the gap before adding training."), status.weightFalling && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, /* @__PURE__ */ React.createElement("b", null, "Weight trending down"), " ", fmt(Math.abs(status.trend.pctPerWeek), 2), "%/wk (", fmt(kgToDisplay(status.trend.slopeKgPerWeek, units), 2), " ", wUnit, "/wk, smoothed) \u2014 faster than the ", IM_WEIGHT_DROP_PCT_PER_WEEK, "%/wk guard during the build.")), /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 } }, /* @__PURE__ */ React.createElement(StatCard, { label: "Still to eat today", value: behind !== null ? `${fmt(Math.max(0, behind))} kcal` : "\u2014", color: behind !== null && behind > 0 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Carbs / protein left", value: status.remainingCarbG !== null ? `${fmt(Math.max(0, status.remainingCarbG))} / ${fmt(Math.max(0, status.remainingProteinG || 0))} g` : "\u2014", color: mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "7-day vs demand", value: status.rollingGap !== null ? `${status.rollingGap >= 0 ? "+" : ""}${fmt(status.rollingGap)} kcal/d` : "\u2014", color: status.underfueled ? coral : status.rollingGap !== null && status.rollingGap < 0 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Weight trend", value: trend ? `${trend.slopeKgPerWeek >= 0 ? "+" : ""}${fmt(kgToDisplay(trend.slopeKgPerWeek, units), 2)} ${wUnit}/wk` : "\u2014", color: status.weightFalling ? coral : dim })), today && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono } }, "Today: target ", fmt(today.target), " kcal \xB7 carbs ", fmt(today.carbTargetG), " g (", fmt(today.imCarbGPerKg, 1), " g/kg day-load)", today.imFloorApplied ? ` \xB7 training-day floor applied (goal ${today.imGoalKcal >= 0 ? "+" : "\u2212"}${fmt(Math.abs(today.imGoalKcal))} + trend ${today.imTrendKcal >= 0 ? "+" : "\u2212"}${fmt(Math.abs(today.imTrendKcal))} kcal would land below demand, so the goal doesn't change today${today.imLightTrainingDay && today.imTrendKcal < 0 ? "; light day, so the trend's deficit still applies" : ""})` : ""), recover.length > 0 && weightKg && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 12.5, lineHeight: 1.6 } }, /* @__PURE__ */ React.createElement("b", null, "Recovery"), " after ", recover.map((r) => r.imKeySessions.map((s) => s.notes || s.activityType).join(", ")).join("; "), ": within ~1h aim for ", /* @__PURE__ */ React.createElement("b", null, fmt(weightKg * 1), "\u2013", fmt(weightKg * 1.2), " g carb"), " + ", /* @__PURE__ */ React.createElement("b", null, "~", fmt(weightKg * 0.3), " g protein"), " (1.0\u20131.2 g/kg + 0.3 g/kg)."), fuelDays.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 6 } }, "In-session fueling (planned \u2265", IM_FUEL_MIN_SESSION_MIN, " min)"), /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Day"), /* @__PURE__ */ React.createElement("th", null, "Session"), /* @__PURE__ */ React.createElement("th", null, "Carb g/h"), /* @__PURE__ */ React.createElement("th", null, "Fluid ml/h"), /* @__PURE__ */ React.createElement("th", null, "Sodium mg/h"), /* @__PURE__ */ React.createElement("th", null, "Total carb"))), /* @__PURE__ */ React.createElement("tbody", null, fuelDays.flatMap((r) => r.imSessionFuel.map(({ session, fuel }, i) => /* @__PURE__ */ React.createElement("tr", { key: `${r.date}-${i}` }, /* @__PURE__ */ React.createElement("td", null, r.label), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, session.activityType, " ", fmt(session.durationMin), "\u2032 Z", session.zone, session.notes ? ` \u2014 ${session.notes}` : ""), /* @__PURE__ */ React.createElement("td", null, fmt(fuel.carbGPerH), fuel.fromPlan ? "" : "*"), /* @__PURE__ */ React.createElement("td", null, fmt(fuel.fluidMlPerH)), /* @__PURE__ */ React.createElement("td", null, fmt(fuel.sodiumMgPerH)), /* @__PURE__ */ React.createElement("td", null, fmt(fuel.totalCarbG), " g")))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "* default by duration/intensity (no ", /* @__PURE__ */ React.createElement("code", null, "fuel"), " on the planned session). Fluid/sodium: adjust to heat and sweat rate.")));
+    const eb = cal && cal.energyBalance;
+    const signed = (v) => `${v >= 0 ? "+" : "\u2212"}${fmt(Math.abs(v))}`;
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 20, borderColor: status.underfueled || status.weightFalling ? coral : line } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 12, display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" } }, /* @__PURE__ */ React.createElement(Icon, { path: ICONS.flame, size: 15, color: gold }), " Race Training Mode", /* @__PURE__ */ React.createElement("span", { style: { fontFamily: mono, fontSize: 10.5, fontWeight: 600, padding: "2px 7px", borderRadius: 3, border: `1px solid ${active ? mint : amber}`, color: active ? mint : amber } }, active ? "PERSONALIZED" : cal ? "LEARNING \xB7 STANDARD MODEL" : "FITTING\u2026"), /* @__PURE__ */ React.createElement("span", { style: { flex: 1 } }), /* @__PURE__ */ React.createElement("button", { className: "btn-ghost", onClick: onRecalibrate, disabled: calibrating, style: { padding: "4px 10px", fontSize: 11.5, fontFamily: "inherit", fontWeight: 500 } }, calibrating ? "Re-fitting\u2026" : "Re-fit now")), calError && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, calError), !cal && !calError && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim } }, "Fitting your personal models from your logged training, food and weigh-ins\u2026"), cal && !active && /* @__PURE__ */ React.createElement("div", { style: { marginBottom: 14 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, color: dim, marginBottom: 10 } }, "Targets use the app's standard model until your personal NEAT / EPOC model is accurate enough; it switches over by itself the first time it is. Keep logging food and weighing in."), /* @__PURE__ */ React.createElement(RtReadiness, { cal })), active && (status.underfueled || status.weightFalling) && /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gap: 8, marginBottom: 14 } }, status.underfueled && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, /* @__PURE__ */ React.createElement("b", null, "Under-fueling:"), " last ", status.nDays, " days averaged ", fmt(status.avgIntake), " kcal vs ", fmt(status.avgDemand), " personalized demand \u2014 ", /* @__PURE__ */ React.createElement("b", null, fmt(-status.rollingGap), " kcal/day short"), ". Sustained, this is what costs sleep and recovery; close the gap before adding training."), status.weightFalling && /* @__PURE__ */ React.createElement(Banner, { kind: "error" }, /* @__PURE__ */ React.createElement("b", null, "Weight trending down"), " ", fmt(Math.abs(status.trend.pctPerWeek), 2), "%/wk (", fmt(kgToDisplay(status.trend.slopeKgPerWeek, units), 2), " ", wUnit, "/wk, smoothed) \u2014 faster than the ", RT_WEIGHT_DROP_PCT_PER_WEEK, "%/wk guard during a build.")), active && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 } }, /* @__PURE__ */ React.createElement(StatCard, { label: "Still to eat today", value: behind !== null ? `${fmt(Math.max(0, behind))} kcal` : "\u2014", color: behind !== null && behind > 0 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Carbs / protein left", value: status.remainingCarbG !== null ? `${fmt(Math.max(0, status.remainingCarbG))} / ${fmt(Math.max(0, status.remainingProteinG || 0))} g` : "\u2014", color: mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "7-day vs demand", value: status.rollingGap !== null ? `${status.rollingGap >= 0 ? "+" : ""}${fmt(status.rollingGap)} kcal/d` : "\u2014", color: status.underfueled ? coral : status.rollingGap !== null && status.rollingGap < 0 ? amber : mint }), /* @__PURE__ */ React.createElement(StatCard, { label: "Weight trend", value: trend ? `${trend.slopeKgPerWeek >= 0 ? "+" : ""}${fmt(kgToDisplay(trend.slopeKgPerWeek, units), 2)} ${wUnit}/wk` : "\u2014", color: status.weightFalling ? coral : dim })), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10, fontSize: 11.5, color: dim, fontFamily: mono, lineHeight: 1.6 } }, eb && /* @__PURE__ */ React.createElement("div", null, "Personal since ", cal.status.activeSince || "\u2014", ": NEAT ", fmt(eb.neat, 2), "\xD7 BMR (", signed(eb.neatKcalPerDay || 0), " kcal/day) \xB7 EPOC ", fmt(eb.epocPct, 1), "% of session kcal \xB7 maintenance ", fmt(eb.meanDailyExpenditure), " \xB1 ", fmt(eb.meanDailyExpenditureSd), " kcal/day"), today && /* @__PURE__ */ React.createElement("div", null, "Today: target ", fmt(today.target), " kcal \xB7 carbs ", fmt(today.carbTargetG), " g (", fmt(today.rtCarbGPerKg, 1), " g/kg day-load)", today.rtFloorApplied ? ` \xB7 training-day floor applied (goal ${today.rtGoalKcal >= 0 ? "+" : "\u2212"}${fmt(Math.abs(today.rtGoalKcal))} + trend ${today.rtTrendKcal >= 0 ? "+" : "\u2212"}${fmt(Math.abs(today.rtTrendKcal))} kcal would land below demand, so the goal doesn't change today${today.rtLightTrainingDay && today.rtTrendKcal < 0 ? "; light day, so the trend's deficit still applies" : ""})` : "")), /* @__PURE__ */ React.createElement("div", { style: { marginTop: 10 } }, /* @__PURE__ */ React.createElement(RtReadiness, { cal, compact: true }))), cal && /* @__PURE__ */ React.createElement(RtBurnRatesToggle, { cal }), recover.length > 0 && weightKg && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14, fontSize: 12.5, lineHeight: 1.6 } }, /* @__PURE__ */ React.createElement("b", null, "Recovery"), " after ", recover.map((r) => r.rtKeySessions.map((s) => s.notes || s.activityType).join(", ")).join("; "), ": within ~1h aim for ", /* @__PURE__ */ React.createElement("b", null, fmt(weightKg * 1), "\u2013", fmt(weightKg * 1.2), " g carb"), " + ", /* @__PURE__ */ React.createElement("b", null, "~", fmt(weightKg * 0.3), " g protein"), " (1.0\u20131.2 g/kg + 0.3 g/kg)."), efforts.length > 0 && /* @__PURE__ */ React.createElement("div", { style: { marginTop: 14 } }, /* @__PURE__ */ React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 6 } }, "Session fueling minimums"), /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto" } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Day"), /* @__PURE__ */ React.createElement("th", null, "Session"), /* @__PURE__ */ React.createElement("th", null, "Shape"), /* @__PURE__ */ React.createElement("th", null, "Cost"), /* @__PURE__ */ React.createElement("th", null, "Carb burn"), /* @__PURE__ */ React.createElement("th", null, "Before"), /* @__PURE__ */ React.createElement("th", null, "During"), /* @__PURE__ */ React.createElement("th", null, "After"))), /* @__PURE__ */ React.createElement("tbody", null, efforts.map((e) => /* @__PURE__ */ React.createElement("tr", { key: `${e.day.date}-${e.i}` }, /* @__PURE__ */ React.createElement("td", null, e.day.label), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, e.legs.map((l, j) => /* @__PURE__ */ React.createElement("div", { key: j }, j > 0 ? "\u21B3 " : "", l.session.activityType, " ", fmt(l.session.durationMin), "\u2032 Z", l.session.zone, l.session.notes ? ` \u2014 ${l.session.notes}` : ""))), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" }, title: e.note }, e.brick ? "Brick \xB7 " : "", e.label), /* @__PURE__ */ React.createElement("td", { title: e.personalized ? "Your personal kcal/h for this sport and HR zone" : "Standard estimate (personal model for this sport/zone not accurate yet)" }, fmt(e.kcal), e.personalized ? "" : "*"), /* @__PURE__ */ React.createElement("td", null, e.carbBurnGPerH > 0 ? `~${fmt(e.carbBurnGPerH)} g/h` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, e.preCarbG ? `${fmt(e.preCarbG[0])}\u2013${fmt(e.preCarbG[1])} g carb, 1\u20134 h before` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, e.legs.some((l) => l.fuel) ? e.legs.filter((l) => l.fuel).map((l, j) => /* @__PURE__ */ React.createElement("div", { key: j }, e.brick ? `${l.session.activityType}: ` : "", "\u2265", fmt(l.fuel.carbGPerH), " g/h carb \xB7 ", fmt(l.fuel.fluidMlPerH), " ml \xB7 ", fmt(l.fuel.sodiumMgPerH), " mg Na", l.fuel.fromPlan ? " (plan)" : "")) : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { textAlign: "left" } }, e.postCarbG ? `${fmt(e.postCarbG)} g carb + ${fmt(e.postProteinG)} g protein within 1 h` : "\u2014")))))), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 4 } }, "Minimums for the session's effort shape (bricks count as one continuous effort); long-session carbs rise to your gut ceiling in Setup \u2192 Goal. * standard cost estimate \u2014 your personal model for that sport and zone isn't accurate yet. Carb burn: session kcal/h \xD7 the zone's typical carbohydrate share. Fluid/sodium: adjust to heat and sweat rate.")));
   }
-  function IronmanProjection({ projection, error }) {
+  function RaceTrainingProjection({ projection, error }) {
     const weeks = projection && projection.weeks || [];
     if (!weeks.length) {
       return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: 20, fontSize: 12.5, color: dim } }, "Plan projection: ", error || "no scheduled sessions or plan weeks to project.");
@@ -4887,7 +5168,7 @@
     const raceSet = new Set((projection.races || []).map((r) => r.date));
     const fallback = projection.fallbackSources || [];
     const isFallback = (w) => w.source && w.source !== "schedule";
-    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" } }, "Plan projection \u2014 calibrated demand per week"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 12, padding: "0 4px" } }, "Mean kcal/day (bars) and carbs g/kg/day (line) for each week of your training schedule", projection.liveThrough ? ` (through the week of ${projection.liveThrough})` : " (nothing scheduled yet)", fallback.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, "; later weeks come from the plan file", fallback.length > 1 ? "s" : "", " ", fallback.join(", "), " and are shown dimmed"), ". Race days and the days of this week already gone are left out of the averages. Weekly figures use today's weight (", fmt(projection.weightKg, 1), " kg)."), /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width, height: 240, data, margin: { top: 4, right: 12, left: -6, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 10, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false, interval: 1 }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "gkg", orientation: "right", domain: [0, 12], tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(CustomTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "targetKcalPerDay", name: "Target kcal/day", fill: panel2, stroke: cyan, strokeWidth: 1, radius: [2, 2, 0, 0] }, data.map((w) => /* @__PURE__ */ React.createElement(Cell, { key: w.weekStart, fillOpacity: isFallback(w) ? 0.35 : 1, strokeOpacity: isFallback(w) ? 0.35 : 1, strokeDasharray: isFallback(w) ? "3 2" : void 0 }))), /* @__PURE__ */ React.createElement(Line, { yAxisId: "gkg", type: "monotone", dataKey: "carbGPerKg", name: "Carbs g/kg/day", stroke: mint, strokeWidth: 2, dot: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { yAxisId: "kcal", y: 6500, stroke: coral, strokeDasharray: "4 3" }))), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 320, overflow: "auto", marginTop: 12 } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Week"), /* @__PURE__ */ React.createElement("th", null, "Phase"), /* @__PURE__ */ React.createElement("th", null, "From"), /* @__PURE__ */ React.createElement("th", null, "Hours"), /* @__PURE__ */ React.createElement("th", null, "Demand kcal/d"), /* @__PURE__ */ React.createElement("th", null, "Target kcal/d"), /* @__PURE__ */ React.createElement("th", null, "Peak day"), /* @__PURE__ */ React.createElement("th", null, "Carbs g/d"), /* @__PURE__ */ React.createElement("th", null, "g/kg"), /* @__PURE__ */ React.createElement("th", null, "Fat g/d"))), /* @__PURE__ */ React.createElement("tbody", null, weeks.map((w) => /* @__PURE__ */ React.createElement("tr", { key: w.weekStart, style: isFallback(w) ? { opacity: 0.55 } : void 0 }, /* @__PURE__ */ React.createElement("td", null, w.weekStart, w.raceDays && w.raceDays.length ? ` \u{1F3C1}` : ""), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, w.phase), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, isFallback(w) ? w.source : "schedule"), /* @__PURE__ */ React.createElement("td", null, fmt(w.plannedHours, 1)), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(w.demandKcalPerDay)), /* @__PURE__ */ React.createElement("td", { style: { color: cyan, fontWeight: 600 } }, fmt(w.targetKcalPerDay)), /* @__PURE__ */ React.createElement("td", { style: { color: w.peakDayDemandKcal > 6500 ? coral : dim } }, fmt(w.peakDayDemandKcal)), /* @__PURE__ */ React.createElement("td", null, fmt(w.carbGPerDay)), /* @__PURE__ */ React.createElement("td", null, fmt(w.carbGPerKg, 1)), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(w.fatGPerDay))))))), raceSet.size > 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6 } }, "Races: ", (projection.races || []).map((r) => `${r.name} (${r.date})`).join(" \xB7 ")));
+    return /* @__PURE__ */ React.createElement("div", { className: "card", style: { padding: "20px 20px 12px" } }, /* @__PURE__ */ React.createElement("div", { style: { fontFamily: grotesk, fontWeight: 600, fontSize: 14, marginBottom: 4, padding: "0 4px" } }, "Plan projection \u2014 ", projection.active ? "personalized" : "standard model", " demand per week"), /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11.5, color: dim, marginBottom: 12, padding: "0 4px" } }, "Mean kcal/day (bars) and carbs g/kg/day (line) for each week of your training schedule", projection.liveThrough ? ` (through the week of ${projection.liveThrough})` : " (nothing scheduled yet)", fallback.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, "; later weeks come from the plan file", fallback.length > 1 ? "s" : "", " ", fallback.join(", "), " and are shown dimmed"), ".", projection.active ? " Uses your personal NEAT / EPOC, and personal session costs wherever they're accurate (the Personal column)." : " Your personal NEAT / EPOC model is still learning, so this uses the standard model, with personal session costs where they're already accurate.", " ", "Race days and the days of this week already gone are left out of the averages. Weekly figures use today's weight (", fmt(projection.weightKg, 1), " kg)."), /* @__PURE__ */ React.createElement("div", { style: { overflowX: "auto", overflowY: "hidden", maxWidth: "100%" } }, /* @__PURE__ */ React.createElement(ComposedChart, { width, height: 240, data, margin: { top: 4, right: 12, left: -6, bottom: 0 } }, /* @__PURE__ */ React.createElement(CartesianGrid, { stroke: line, vertical: false }), /* @__PURE__ */ React.createElement(XAxis, { dataKey: "label", tick: { fill: dim, fontSize: 10, fontFamily: mono }, axisLine: { stroke: line }, tickLine: false, interval: 1 }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "kcal", tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(YAxis, { yAxisId: "gkg", orientation: "right", domain: [0, 12], tick: { fill: dim, fontSize: 11, fontFamily: mono }, axisLine: false, tickLine: false }), /* @__PURE__ */ React.createElement(Tooltip, { content: /* @__PURE__ */ React.createElement(CustomTooltip, null) }), /* @__PURE__ */ React.createElement(Bar, { yAxisId: "kcal", dataKey: "targetKcalPerDay", name: "Target kcal/day", fill: panel2, stroke: cyan, strokeWidth: 1, radius: [2, 2, 0, 0] }, data.map((w) => /* @__PURE__ */ React.createElement(Cell, { key: w.weekStart, fillOpacity: isFallback(w) ? 0.35 : 1, strokeOpacity: isFallback(w) ? 0.35 : 1, strokeDasharray: isFallback(w) ? "3 2" : void 0 }))), /* @__PURE__ */ React.createElement(Line, { yAxisId: "gkg", type: "monotone", dataKey: "carbGPerKg", name: "Carbs g/kg/day", stroke: mint, strokeWidth: 2, dot: false }), /* @__PURE__ */ React.createElement(ReferenceLine, { yAxisId: "kcal", y: 6500, stroke: coral, strokeDasharray: "4 3" }))), /* @__PURE__ */ React.createElement("div", { style: { maxHeight: 320, overflow: "auto", marginTop: 12 } }, /* @__PURE__ */ React.createElement("table", { className: "data" }, /* @__PURE__ */ React.createElement("thead", null, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", null, "Week"), /* @__PURE__ */ React.createElement("th", null, "Phase"), /* @__PURE__ */ React.createElement("th", null, "From"), /* @__PURE__ */ React.createElement("th", null, "Hours"), /* @__PURE__ */ React.createElement("th", null, "Personal"), /* @__PURE__ */ React.createElement("th", null, "Demand kcal/d"), /* @__PURE__ */ React.createElement("th", null, "Target kcal/d"), /* @__PURE__ */ React.createElement("th", null, "Peak day"), /* @__PURE__ */ React.createElement("th", null, "Carbs g/d"), /* @__PURE__ */ React.createElement("th", null, "g/kg"), /* @__PURE__ */ React.createElement("th", null, "Fat g/d"))), /* @__PURE__ */ React.createElement("tbody", null, weeks.map((w) => /* @__PURE__ */ React.createElement("tr", { key: w.weekStart, style: isFallback(w) ? { opacity: 0.55 } : void 0 }, /* @__PURE__ */ React.createElement("td", null, w.weekStart, w.raceDays && w.raceDays.length ? ` \u{1F3C1}` : ""), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, w.phase), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, isFallback(w) ? w.source : "schedule"), /* @__PURE__ */ React.createElement("td", null, fmt(w.plannedHours, 1)), /* @__PURE__ */ React.createElement("td", { style: { color: dim }, title: "Share of planned minutes costed with your personal kcal/h" }, w.personalizedSessionShare !== null && w.personalizedSessionShare !== void 0 ? `${fmt(w.personalizedSessionShare * 100)}%` : "\u2014"), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(w.demandKcalPerDay)), /* @__PURE__ */ React.createElement("td", { style: { color: cyan, fontWeight: 600 } }, fmt(w.targetKcalPerDay)), /* @__PURE__ */ React.createElement("td", { style: { color: w.peakDayDemandKcal > 6500 ? coral : dim } }, fmt(w.peakDayDemandKcal)), /* @__PURE__ */ React.createElement("td", null, fmt(w.carbGPerDay)), /* @__PURE__ */ React.createElement("td", null, fmt(w.carbGPerKg, 1)), /* @__PURE__ */ React.createElement("td", { style: { color: dim } }, fmt(w.fatGPerDay))))))), raceSet.size > 0 && /* @__PURE__ */ React.createElement("div", { style: { fontSize: 11, color: dim, marginTop: 6 } }, "Races: ", (projection.races || []).map((r) => `${r.name} (${r.date})`).join(" \xB7 ")));
   }
   function MacroCell({ actual, target }) {
     if (target === null) return /* @__PURE__ */ React.createElement("span", { style: { color: dim } }, "\u2014");
@@ -4951,9 +5232,10 @@
     const nonZero = (v) => Math.abs(v || 0) >= 0.5;
     const demandParts = [
       ["BMR", s.bmr, true],
-      [s.im ? "NEAT (calibrated)" : "NEAT", s.neat, false],
+      [s.rt ? "NEAT (personal)" : "NEAT", s.neat, false],
       ["Training", s.exercise, false],
-      [s.im ? "Activity scale" : "EPOC", s.epoc, false],
+      ["Planned, not synced yet", s.stacked, false],
+      [s.rt ? "EPOC (personal)" : "EPOC", s.epoc, false],
       ["Fatigue buffer", s.fatigue, false]
     ];
     const targetParts = [
@@ -4961,7 +5243,7 @@
       ["Trend calibration", s.calibration],
       ["Pre-load repayment", s.repaid],
       ["Pre-load borrow", s.borrowed],
-      ["Under-fueling floor", s.imFloor],
+      ["Under-fueling floor", s.rtFloor],
       ["Macro floor", s.macroFloor]
     ];
     const rowStyle = { display: "flex", justifyContent: "space-between", gap: 16 };

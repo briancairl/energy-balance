@@ -34,19 +34,25 @@ default) connect cleanly instead of erroring on a plain-HTTP server. See the
 
 This uses only the Python standard library — nothing to pip install.
 
-IronMan mode (optional, profile.ironmanMode — toggled in Setup -> Goal):
-  ironman_calibrate.py fits the athlete's own session costs (kcal/h by
-  discipline and zone, from Strava calories with activity-kcal-overrides
-  applied) and an effective NEAT multiplier + activity-kcal scale (Kalman
-  filter over the weigh-ins, regularized toward the current profile). The
-  result lives in the `ironman-calibration` store key.
-    POST /api/ironman/calibrate   re-fit now and save (via update_store)
-    GET  /api/ironman/projection  weekly calibrated kcal/carb demand per week
-                                  of the live training-schedule, falling back
+Race Training Mode (optional, profile.raceTrainingMode — Setup -> Goal;
+replaced IronMan mode):
+  race_training.py learns the athlete's own session costs (kcal/h per
+  activity type and heart-rate zone, from Strava / intervals.icu calories
+  with activity-kcal-overrides applied) and their NEAT and EPOC (Kalman
+  filter over the weigh-ins, regularized toward the current profile), with
+  an accuracy flag on each. Saved in the `race-training-calibration` store
+  key. While the mode is on, race_training_auto_loop re-fits on its own
+  whenever the logged data changes (checked every few minutes) and once a
+  day; the app falls back to its standard model wherever a piece isn't
+  accurate yet. Strava heart rate for activities cached before it was
+  stored is backfilled from the activity list (cheap: 100 per request).
+    POST /api/race-training/calibrate   re-fit now and save (via update_store)
+    GET  /api/race-training/projection  weekly kcal/carb demand per week of
+                                  the live training-schedule, falling back
                                   to configs/schedule_sources/ plan files past
                                   its last session (read-only;
                                   ?from=&to= week-start bounds)
-  CLI: python3 src/python/ironman_calibrate.py --store secrets/app_store.json
+  CLI: python3 src/python/race_training.py --store secrets/app_store.json
        [--plan configs/schedule_sources/<plan>.json] [--out out.json]
   Tests: python3 -m unittest discover -s src/python -p 'test_*.py'
 
@@ -143,7 +149,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import schedule_sync
-import ironman_calibrate
+import race_training
 import expenditure_audit
 import macrosfirst_targets
 import calendar_export
@@ -788,7 +794,7 @@ def schedule_sources_sync_loop(poll_seconds=30):
 
 def load_schedule_source_plans():
     """Every schedule_sources/*.json file in "plan" shape ({meta, weeks}),
-    oldest-modified first, so ironman_calibrate.project_plan lets the newest
+    oldest-modified first, so race_training.project_plan lets the newest
     file win for any week two files both cover. "entries"-shape files carry
     no week structure and are skipped. Read-only — never touches the store."""
     plans = []
@@ -798,7 +804,7 @@ def load_schedule_source_plans():
                 data = json.load(f)
             mtime = os.path.getmtime(path)
         except (OSError, json.JSONDecodeError) as e:
-            print(f"[ironman] skipping {path}: {e}")
+            print(f"[race-training] skipping {path}: {e}")
             continue
         if isinstance(data, dict) and isinstance(data.get("weeks"), list):
             plans.append((mtime, tag, data))
@@ -806,21 +812,174 @@ def load_schedule_source_plans():
     return [(tag, data) for _, tag, data in plans]
 
 
-def run_ironman_calibration():
-    """Re-fits IronMan-mode parameters from the current store and saves them
-    under `ironman-calibration`. The (slow-ish, ~1s) fit runs on a snapshot
-    OUTSIDE the store lock; only the final single-key write goes through
-    update_store, so a concurrent nutrition/weight save is never blocked on
-    it or clobbered by it."""
-    snapshot = load_store()
-    plans = [p for _, p in load_schedule_source_plans()]
-    calibration = ironman_calibrate.run_calibration(snapshot, plans)
+RACE_TRAINING_KEY = "race-training-calibration"
+RACE_TRAINING_TZ_KEY = "race-training-tz-offset"
+RACE_TRAINING_POLL_SECONDS = 5 * 60
+STRAVA_HR_FIELDS = ("average_heartrate", "max_heartrate")
+_race_training_lock = threading.Lock()
 
-    def mutate(s):
-        s["ironman-calibration"] = calibration
-        return s
-    update_store(mutate)
-    return calibration
+
+def strava_hr_from_disk_cache():
+    """{activity id: {average_heartrate, max_heartrate}} from the server's
+    own Strava cache, for activities whose heart rate has been fetched."""
+    out = {}
+    for acts in (load_cache().get("by_date") or {}).values():
+        for a in acts or []:
+            if any(k in a for k in STRAVA_HR_FIELDS):
+                out[str(a.get("id"))] = {k: a.get(k) for k in STRAVA_HR_FIELDS}
+    return out
+
+
+def merge_strava_hr(activities, hr_by_id):
+    """Adds cached heart rate to store-side Strava activities that lack it.
+    Returns how many changed. (The browser writes the store's strava-cache
+    from its own in-memory copy, which may predate a backfill.)"""
+    n = 0
+    for a in activities or []:
+        hr = hr_by_id.get(str(a.get("id")))
+        if hr and any(a.get(k) is None and hr.get(k) is not None for k in STRAVA_HR_FIELDS):
+            for k in STRAVA_HR_FIELDS:
+                if a.get(k) is None:
+                    a[k] = hr.get(k)
+            n += 1
+    return n
+
+
+def backfill_strava_heart_rate(max_pages=30):
+    """Strava activities cached before heart rate was stored have no HR
+    fields. Their date range is re-listed from /athlete/activities (the
+    summary carries average/max HR, 100 activities a request — no detail
+    calls), and the fields are merged into the disk cache; an activity
+    Strava reports without HR gets None, so it isn't asked about again.
+    Returns {"updated": n, "pending": n} or {"error": ...}."""
+    cfg = get_config()
+    tokens = ensure_fresh_token(cfg) if cfg else None
+    if not tokens:
+        return {"error": "Strava not connected"}
+    cache = load_cache()
+    by_date = cache.get("by_date") or {}
+    missing_dates = sorted(d for d, acts in by_date.items()
+                           if any(not any(k in a for k in STRAVA_HR_FIELDS) for a in acts or []))
+    if not missing_dates:
+        return {"updated": 0, "pending": 0}
+    after_ts = int(time.mktime(time.strptime(missing_dates[0], "%Y-%m-%d")))
+    before_ts = int(time.mktime(time.strptime(missing_dates[-1], "%Y-%m-%d"))) + 86400
+    summaries = {}
+    try:
+        for page in range(1, max_pages + 1):
+            url = f"{STRAVA_API}/athlete/activities?after={after_ts}&before={before_ts}&per_page=100&page={page}"
+            batch = http_get_json(url, tokens["access_token"])
+            for x in batch or []:
+                summaries[str(x.get("id"))] = x
+            if not batch or len(batch) < 100:
+                break
+    except urllib.error.HTTPError as e:
+        return {"error": f"Strava API error {e.code}"}
+    except Exception as e:
+        return {"error": str(e)}
+    updated = pending = 0
+
+    def apply(c):
+        nonlocal updated, pending
+        updated = pending = 0
+        for d in missing_dates:
+            for a in (c.get("by_date") or {}).get(d) or []:
+                if any(k in a for k in STRAVA_HR_FIELDS):
+                    continue
+                x = summaries.get(str(a.get("id")))
+                if x is None:
+                    pending += 1
+                    continue
+                for k in STRAVA_HR_FIELDS:
+                    a[k] = x.get(k)
+                updated += 1
+        return c
+    cache = apply(load_cache())
+    save_cache(cache)
+    return {"updated": updated, "pending": pending}
+
+
+def race_training_today(store):
+    """The athlete's calendar date (see macrosfirst_local_today): the offset
+    the browser sent with its last calibrate request, else MacrosFirst's."""
+    off = store.get(RACE_TRAINING_TZ_KEY)
+    if off is None:
+        off = store.get("macrosfirst-target-tz-offset")
+    return macrosfirst_local_today(off)
+
+
+def race_training_snapshot():
+    """The store as the calibration should see it: store-side Strava
+    activities topped up with heart rate from the server's disk cache."""
+    snapshot = load_store()
+    sc = snapshot.get("strava-cache")
+    if isinstance(sc, dict):
+        merge_strava_hr(sc.get("activities"), strava_hr_from_disk_cache())
+    return snapshot
+
+
+def run_race_training_calibration(backfill=True):
+    """Re-fits the Race Training models and saves them under
+    `race-training-calibration` (dropping the old `ironman-calibration`).
+    The fit (~1-2 s) runs on a snapshot OUTSIDE the store lock; only the
+    final single-key write goes through update_store, so a concurrent
+    nutrition/weight save is never blocked on it or clobbered by it. The
+    heart-rate merge is written back to the store's strava-cache too, so
+    the browser sees it on its next load."""
+    with _race_training_lock:
+        backfill_result = backfill_strava_heart_rate() if backfill else None
+        snapshot = race_training_snapshot()
+        plans = [p for _, p in load_schedule_source_plans()]
+        calibration = race_training.run_calibration(
+            snapshot, plans, race_training_today(snapshot), prev=snapshot.get(RACE_TRAINING_KEY))
+        if backfill_result and backfill_result.get("error") and backfill_result["error"] != "Strava not connected":
+            calibration["notes"].append(f"Heart-rate backfill from Strava skipped: {backfill_result['error']}.")
+        hr_by_id = strava_hr_from_disk_cache()
+
+        def mutate(s):
+            s[RACE_TRAINING_KEY] = calibration
+            s.pop("ironman-calibration", None)
+            sc = s.get("strava-cache")
+            if isinstance(sc, dict):
+                merge_strava_hr(sc.get("activities"), hr_by_id)
+            return s
+        update_store(mutate)
+        return calibration
+
+
+def race_training_refit_due(store):
+    """Why a re-fit is due (a short string), or None. Only while the mode is
+    on: no calibration yet / an IronMan-era one, a new day (recency weights
+    and the window move), or any input changed since the last fit."""
+    if not race_training.mode_enabled(store.get("profile")):
+        return None
+    cal = store.get(RACE_TRAINING_KEY)
+    if not isinstance(cal, dict) or cal.get("version") != race_training.CALIBRATION_VERSION:
+        return "no calibration yet"
+    if cal.get("fittedOn") != race_training.d2s(race_training_today(store)):
+        return "new day"
+    if cal.get("inputHash") != race_training.input_fingerprint(store):
+        return "new data"
+    return None
+
+
+def race_training_auto_loop(poll_seconds=RACE_TRAINING_POLL_SECONDS):
+    """Keeps the Race Training models current without anyone pressing a
+    button: new activities, weigh-ins or food logs (from any device, or the
+    nightly MacrosFirst sync) trigger a re-fit within a few minutes."""
+    time.sleep(20)
+    while True:
+        try:
+            snapshot = race_training_snapshot()
+            why = race_training_refit_due(snapshot)
+            if why:
+                cal = run_race_training_calibration()
+                st = cal.get("status") or {}
+                print(f"[race-training] re-fit ({why}): {'active' if st.get('active') else 'learning'}, "
+                      f"{st.get('costCellsReady')}/{st.get('costCellsTotal')} cost cells ready")
+        except Exception as e:
+            print(f"[race-training] auto re-fit failed: {e}")
+        time.sleep(poll_seconds)
 
 
 # ---------- calendar export (Google Calendar + .ics) ----------
@@ -1359,34 +1518,38 @@ class Handler(BaseHTTPRequestHandler):
             store = load_store()
             return self._send_json({"key": key, "value": store.get(key)})
 
-        # IronMan mode's whole-plan forward projection. Follows the live
+        # Race Training Mode's whole-plan forward projection. Follows the live
         # `training-schedule` (what the Schedule tab / Training designer
         # edit) week by week, and falls back to the plan files in
         # schedule_sources/ only for weeks past the last scheduled session
         # (schedule_sync imports just ~8 weeks of a plan, far short of a full
-        # IM build). Read-only: uses the saved `ironman-calibration` if there
-        # is one, else fits on the fly without saving it.
+        # build). Read-only: uses the saved `race-training-calibration` if
+        # there is one, else fits on the fly without saving it. Each week uses
+        # personalized numbers only where they're accurate enough (see
+        # race_training.project_plan), the standard model elsewhere.
         #   ?from=YYYY-MM-DD&to=YYYY-MM-DD  (week-start bounds; default: this
         #   week's Monday .. end of schedule/plan)
-        if path == "/api/ironman/projection":
+        if path == "/api/race-training/projection":
             store = load_store()
             plans = load_schedule_source_plans()
             schedule = store.get("training-schedule") or []
             if not plans and not schedule:
                 return self._send_json({"weeks": [], "sources": [], "error": "no training schedule or plan files in schedule_sources/"})
             plan_dicts = [p for _, p in plans]
-            calibration = store.get("ironman-calibration")
+            calibration = store.get(RACE_TRAINING_KEY)
+            if not isinstance(calibration, dict) or calibration.get("version") != race_training.CALIBRATION_VERSION:
+                calibration = None
             saved = bool(calibration)
+            today = race_training_today(store)
             if not calibration:
-                calibration = ironman_calibrate.run_calibration(store, plan_dicts)
-            today = datetime.now().date()
+                calibration = race_training.run_calibration(store, plan_dicts, today)
             start = qs.get("from", [None])[0] or (today - timedelta(days=today.weekday())).isoformat()
             end = qs.get("to", [None])[0]
             if (start and not DATE_RE.match(start)) or (end and not DATE_RE.match(end)):
                 return self._send_json({"error": "from/to must be YYYY-MM-DD"}, 400)
-            live_weeks, info = ironman_calibrate.live_plan_weeks(schedule, plans, start, end)
-            athlete = ironman_calibrate.athlete_inputs(store, plan_dicts)
-            weeks = ironman_calibrate.project_plan([{"weeks": live_weeks}], calibration, athlete, start, end, today=today)
+            live_weeks, info = race_training.live_plan_weeks(schedule, plans, start, end)
+            athlete = race_training.athlete_inputs(store, plan_dicts)
+            weeks = race_training.project_plan([{"weeks": live_weeks}], calibration, athlete, start, end, today=today)
             # Races: the live schedule's race entries first (they're what
             # taper/carb-load use), then any plan-file race the schedule
             # doesn't already have, by date or by name (schedule_sync moves
@@ -1412,6 +1575,7 @@ class Handler(BaseHTTPRequestHandler):
                 "fallbackSources": info["fallbackSources"],
                 "calibrationSaved": saved,
                 "calibrationFittedAt": calibration.get("fittedAt"),
+                "active": bool((calibration.get("status") or {}).get("active")),
                 "weightKg": athlete["weightKg"],
             })
 
@@ -1581,6 +1745,9 @@ class Handler(BaseHTTPRequestHandler):
                             "kilojoules": s.get("kilojoules"),
                             "calories": detail.get("calories"),
                             "suffer_score": detail.get("suffer_score") or s.get("suffer_score"),
+                            # Race Training Mode's heart-rate zone models.
+                            "average_heartrate": s.get("average_heartrate") or detail.get("average_heartrate"),
+                            "max_heartrate": s.get("max_heartrate") or detail.get("max_heartrate"),
                         })
 
                     for d, acts in fetched_by_date.items():
@@ -2000,11 +2167,22 @@ class Handler(BaseHTTPRequestHandler):
             update_store(save)
             return self._send_json({"ok": True, "feedPath": f"/calendar/feed/{token}.ics" if token else None})
 
-        # Re-fits IronMan-mode calibration on demand (Setup -> Goal ->
-        # "Recalibrate"). Writes `ironman-calibration` via update_store.
-        if path == "/api/ironman/calibrate":
+        # Re-fits the Race Training models now (Setup -> Goal -> "Re-fit
+        # now", the toggle, and after a dashboard Sync). Optional body
+        # {tzOffsetMin} so "today" is the athlete's date, not the server's.
+        if path == "/api/race-training/calibrate":
             try:
-                calibration = run_ironman_calibration()
+                body = self._read_json_body() if int(self.headers.get("Content-Length") or 0) else {}
+            except json.JSONDecodeError:
+                body = {}
+            off = body.get("tzOffsetMin") if isinstance(body, dict) else None
+            if isinstance(off, (int, float)) and not isinstance(off, bool) and abs(off) <= 14 * 60:
+                def save_off(s, o=off):
+                    s[RACE_TRAINING_TZ_KEY] = o
+                    return s
+                update_store(save_off)
+            try:
+                calibration = run_race_training_calibration()
             except Exception as e:
                 return self._send_json({"error": f"calibration failed: {e}"}, 500)
             return self._send_json({"ok": True, "calibration": calibration})
@@ -2114,6 +2292,7 @@ def main():
 
     threading.Thread(target=schedule_sources_sync_loop, daemon=True).start()
     threading.Thread(target=gcal_daily_sync_loop, daemon=True).start()
+    threading.Thread(target=race_training_auto_loop, daemon=True).start()
     if get_google_config():
         print("  Google Calendar export configured (Setup → Calendar export).")
     n_sources = len(schedule_sync.discover_schedule_sources(SCHEDULE_SOURCES_DIR))

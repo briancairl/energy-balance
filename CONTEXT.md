@@ -34,7 +34,7 @@ index.html    Served as-is from the project root
 | `configs/config.json` | Secrets and settings. **Not delivered/committed** — copy from `configs/config.example.json`. |
 | `configs/config.example.json` | Template with every recognized config field. |
 | `src/python/expenditure_audit.py` | Measures non-exercise expenditure from intake + weight trend and suggests NEAT settings (Model tuning). CLI + imported by `server.py`. |
-| `src/python/ironman_calibrate.py` | IronMan-mode calibration (stdlib only): session-cost fit, energy-balance fit, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
+| `src/python/race_training.py` | Race Training Mode models (stdlib only; replaced `ironman_calibrate.py`): per activity type × heart-rate zone session-cost fit, NEAT/EPOC energy-balance fit, accuracy gates, empirical intake-vs-load relation, whole-plan projection. CLI + imported by `server.py`. |
 | `src/python/test_*.py` | Unit tests (synthetic fixtures only): `python3 -m unittest discover -s src/python -p 'test_*.py'`. |
 | `src/python/calendar_export.py` | Calendar export logic (stdlib, no I/O): schedule → events, `.ics` text, Google event bodies and the replace diff. |
 | `src/python/google_calendar.py` | Google Calendar API client + OAuth helpers used by `server.py`. |
@@ -106,7 +106,8 @@ src/js/app.js` confirms the compiled output is valid JS.
   accepts either `?days=N` (full window, used for the initial bootstrap) or `?dates=csv`
   (surgical, used for incremental syncs triggered by new nutrition/training data).
 - Per-activity `calories` only exists on the *detail* endpoint, not the summary list — the
-  server makes one extra call per activity, but only for dates not already cached.
+  server makes one extra call per activity, but only for dates not already cached. Average/max heart
+  rate come from the summary (stored since Race Training Mode; older cache entries are backfilled, see there).
 - Outbound requests send a real browser User-Agent (`OUTBOUND_HEADERS`) — Strava/Cloudflare
   fronting can otherwise 403 on Python's default `Python-urllib/3.x` UA (this bit
   intervals.icu in practice; applied everywhere defensively).
@@ -275,7 +276,20 @@ date's value directly as if it were flat.
 ### Training-data source priority, per day
 Strava (actual) → intervals.icu (actual, fallback) → scheduled/planned session (estimate,
 only if neither actual source has anything) → confirmed rest day (a real zero, not a gap).
+Exception: planned sessions flagged `stackOnActuals` (below) are added on top of synced ones until matched.
 A day is only flagged "missing" if genuinely none of these apply.
+
+### Planned sessions stacked on synced ones (`stackOnActuals`)
+A non-race schedule entry may carry `stackOnActuals: true` (editor checkbox "Count it before it's synced, on top of
+the day's other workouts", off by default; kept by designer copies/splits and `expandRepeatingToSingles`). On a day
+whose training source is Strava/intervals.icu, today or later, `dailyRows` pairs the day's planned items with its
+synced activities using the calendar's own `matchDayActivities` (same manual match overrides, activities from
+`getActivityLibrary`), and every flagged session left unmatched adds its estimate (`plannedSessionCost`, so personal
+Race Training rates where accurate) plus EPOC, duration and intensity to the day. Past days never stack (an unmatched
+session there just didn't happen); once the activity syncs or is matched by hand, the real one replaces the estimate.
+Rows carry `stackedKcal` / `stackedSessions`; the Target stack-up tooltip shows it as "Planned, not synced yet"
+(`targetStack.stacked`, with `exercise` = synced only), the dashboard's training-source dot gets a cyan ring and says
+what's still planned, the Race Training fueling table includes those sessions, and calendar chips show a small +.
 
 ### Weight auto-populates from history
 `weightLog` is keyed by date. On every app load, `profile.weightKg` is overwritten with the
@@ -356,85 +370,129 @@ history and just persist as entered.
 `src/python/expenditure_audit.py` (stdlib, CLI + `GET /api/expenditure/audit?days=56`, read-only) measures
 what the athlete burns outside logged workouts instead of assuming it:
 observed TDEE = mean logged intake − 7700 × (RTS-smoothed trend-weight change) / days; non-exercise =
-TDEE − device workout kcal (counted exactly like the non-IronMan `dailyRows` path: Strava `calories` → kJ
+TDEE − device workout kcal (counted exactly like the standard (non-Race-Training) `dailyRows` path: Strava `calories` → kJ
 fallback, else intervals.icu). That non-exercise figure (BMR + TEF + NEAT + EPOC + logging bias) is compared
 with the app's `baseline + EPOC + fatigue buffer`, and the suggested `neatFactor` / `neatOffset` is the one
 that closes the gap with EPOC sensitivity and the fatigue buffer left as they are. Uncertainty = smoother level
 SD at both ends + a ±0.25 kg water/glycogen floor + 600 kcal per unlogged day. Also reports rolling 14-day
 windows, a load-response slope (non-exercise kcal per +100 kcal/day of training, across non-overlapping
-windows; tests EPOC vs NEAT compensation) and a wide-prior Kalman split (`ironman_calibrate.fit_energy_balance`).
+windows; tests EPOC vs NEAT compensation) and a wide-prior Kalman split (`race_training.fit_energy_balance`).
 All numbers are *effective* (absorb under-logging and device bias), deliberately. The NEAT slider now goes to 1.8×,
 since measured values above 1.4× are common for athletes once food thermogenesis is counted.
 
-## IronMan mode (`profile.ironmanMode`, Setup → Goal)
+## Race Training Mode (`profile.raceTrainingMode`, Setup → Goal)
 
-A layer on top of the core model, for an athlete whose real failure mode is under-fueling a
-long-course build. **Off = byte-for-byte the old behavior.** Verified by rendering every tab
-against `main`'s compiled app.js with the same store: identical DOM apart from the toggle
-itself, and identical requests. Every IronMan branch in `dailyRows` is gated on
-`imCalibrationReady(profile, imCal)`, and the calibration/overrides are only fetched while the mode is on.
+Replaced IronMan mode (December 2026). A layer on top of the core model that *learns* the athlete's
+own numbers from logged activities, food and weigh-ins, and uses each one only once it's accurate.
+**Off = byte-for-byte the standard behavior.** Verified by rendering Dashboard / Schedule / Log against
+`main`'s compiled app.js with the same store: identical text and identical API requests. Everything is
+gated on `rtModel(profile, rtCal)` (null with the mode off), and the calibration/overrides are only
+fetched while the mode is on.
 
-**Calibration** (`ironman_calibrate.py` → store key `ironman-calibration`, written via
-`update_store` by `POST /api/ironman/calibrate`. The fit itself runs on a snapshot *outside*
-the lock, and only the single-key write is locked):
-- *Session cost*: kcal per moving hour by discipline (Swim, Run, Ride + VirtualRide, Strength) and
-  zone, from Strava `calories` (`activity-kcal-overrides` win; ride calories that disagree with
-  `kilojoules` × the athlete's own median ratio by >20–25% are re-derived from kJ). Intensity
-  proxy: avg power ÷ FTP for rides (FTP = intervals.icu eFTP → plan `meta.athlete.estFTP` → 285), suffer
-  score per hour for runs/swims (no distance in the cache, so no pace). Weighted linear fit, evaluated at the
-  average intensity of a session *labelled* with that zone (`ZONE_REF` — a "Z4" session's average
-  includes warm-up, so it is far below threshold). The result is compared against the `ZONES` MET table.
-- *Energy balance*: 1-D Kalman filter on tissue weight, `w += (intake − E)/7700`,
-  `E = neat·BMR(w) + k·sessionKcal`, weigh-ins as measurements (variance inflated the morning after
-  a >2,000 kcal day or a big carb swing, to absorb glycogen/water). `neat`, `k` come from a grid posterior
-  (innovation likelihood + Gaussian prior centred on the current profile: neatFactor
-  (+0.05 if the fatigue buffer is on), 1 + 0.08·epocSensitivity). `neat` is therefore an
-  *effective* NEAT that absorbs the fatigue buffer, and `k` absorbs EPOC. The total expenditure is
-  well identified; the split between them leans on the prior (reported as `shrinkage` / `corrNeatScale`).
+**Migration from IronMan mode.** `migrateIronmanProfile()` maps `ironmanMode` → `raceTrainingMode`,
+`imGutCarbGPerH` → `rtGutCarbGPerH`, `imLightDayMaxKcal` → `rtLightDayMaxKcal` on load (old keys dropped
+on the next profile save); the server's `race_training.mode_enabled()` also honors the old flag. The
+old `ironman-calibration` key is ignored and deleted on the first new fit (calibration `version` 2).
+Endpoints moved to `/api/race-training/*`; `ironman_calibrate.py` became `race_training.py`.
+
+**The models** (`race_training.py` → store key `race-training-calibration`, written via `update_store`;
+the fit runs on a snapshot *outside* the lock, only the single-key write is locked):
+- *Session cost per activity type × HR zone*: kcal per moving hour for Run, Ride, Swim, Strength, Other
+  (the app's `ACTIVITY_TYPES`, `map_activity_type` mirrors `mapToActivityType`). Activities: Strava cache
+  (`activity-kcal-overrides` win; ride calories off by >20–25% from `kilojoules` × the athlete's median
+  ratio are re-derived from kJ), intervals.icu for dates Strava has nothing for, and a Strava activity
+  without HR borrows it from the matching intervals.icu session (same sport, moving time within 10%).
+  Intensity = average HR ÷ that sport's max HR; zones are the 5-zone %HRmax model (<60, 60–70, 70–80,
+  80–90, 90+; the schedule editor's `ZONES` labels now say the same). Max HR per sport
+  (`estimate_max_hr`): `profile.hrMaxBpm` (Setup → Goal) > intervals.icu `athlete_max_hr` > 95th
+  percentile of the sport's session peaks (≥5, last year) > another sport scaled by `SPORT_HR_FACTOR` >
+  208 − 0.7·age. Per type: recency-weighted (half-life 120 d, × hours) linear fit kcal/h = a + b·HR%,
+  evaluated at each zone's reference HR (55/65/75/85/93%) and combined inverse-variance with the mean of
+  sessions whose average HR fell in that zone; never cheaper at a higher zone. Strength: one rate.
+  Every cell has an SE and **`ready`** = ≥6 sessions of that type, not an extrapolation (≥3 sessions in
+  the zone, or the reference HR within the observed range ± 4%), relative SE ≤ 10% (≤ 14% to *stay*
+  ready — hysteresis against the previous calibration). No HR data → no zone model → not ready.
+- *Energy balance (NEAT + EPOC)*: 1-D Kalman filter on tissue weight over the last 120 days of weigh-ins,
+  `w += (intake − E)/7700`, `E = neat·BMR(w) + k·sessionKcal`, weigh-ins as measurements (variance inflated
+  the morning after a >2,000 kcal day or a big carb swing). `neat`, `k` from a grid posterior with a Gaussian
+  prior on the current profile (neatFactor (+0.05 if the fatigue buffer is on), 1 + 0.08·epocSensitivity).
+  Reported as burns too: `neatKcalPerDay`, `epocPct` (= k − 1, net of device bias), each ± SD. The total is
+  well identified; the split leans on the prior unless training load varies (`shrinkage`, `corrNeatScale`).
+  **Ready** (`energy_balance_readiness`): ≥10 weigh-ins spanning ≥21 days, ≥80% of days food-logged, and the
+  daily expenditure SD ≤ 150 kcal (≤ 200 to stay). `status.active` = that; `activeSince`, `changedOn`.
 - *Empirical*: weekly intake, corrected by the smoothed weight slope, vs hours / device kcal / CTL (OLS).
-  CTL for the first 42 days of intervals history is skipped (it's seeded at 0).
+- `history`: one entry per fit date (maintenance, NEAT, EPOC %, per-type zone rates, ready cells), last 90.
+- `inputHash` (`input_fingerprint`): hash of everything the fit reads (profile fields, weights, intake,
+  activity ids/kcal/HR, overrides).
 
-**In `dailyRows`** (mode on + calibration present):
-- Strava kcal respects `activity-kcal-overrides`. Planned sessions use the calibrated zone rate
-  (a `sourceActivity` still wins). Demand = `neat·BMR + k·sessionKcal`: the EPOC column shows
-  `(k−1)·sessionKcal`, and the fatigue buffer is 0 because both are inside the fitted parameters.
-- **Training-day floor**: on any day with session kcal, `carbDrivenTarget = max(…, demand)`. The goal
-  deficit, trend correction or a pre-load repayment can't take Target below calibrated maintenance + session.
-  Exception: on a light training day (predicted calibrated session kcal ≤ `profile.imLightDayMaxKcal`,
-  default 500, 100–2000, Setup → Goal → IronMan mode; never a pre-/race-loading day; `imLightTrainingDay`)
-  the floor is `demand + min(0, trendCorrection)`, so the slow trend pull-down still lands there.
-  The rolloverCapped bookkeeping sees the same floor, so an unrealized repayment still rolls forward.
-  Consequence: if goal adjustment + trend correction nets negative (e.g. already gaining faster than the
-  build rate, so the correction cancels the surplus), maintain/build/lose all show calibrated demand on
-  training days. That's intended; `imGoalFloorSummary` (on `ironmanStatus.goalFloor`) explains it in the
-  Goal card (`ImGoalFloorNote`) and on the IronMan panel's "Today:" line (rows carry `imGoalKcal` /
-  `imTrendKcal`).
-- **Carbs** = max(IOC/Burke tier value, day-load periodization on session kcal:
-  `IM_CARB_LOAD_ANCHORS`, ~5–7 g/kg easy → 8–10 moderate-long → 10–12 big). On pre-load/race-load
-  days that becomes the floor under the bump, so borrow/repay and carb-load still only fund the
-  bump *above* the day's own carbs. Protein is unchanged (`proteinGPerKg`).
-- Rows gain `imCarbGPerKg`, `imFloorKcal`, `imFloorApplied`, `imSessionFuel` (planned Ride/Run
-  ≥75 min: the session's `fuel` wins field by field, otherwise defaults by duration/zone capped by
-  `profile.imGutCarbGPerH`, default 90 g/h), and `imKeySessions` (`key`, Z4+, or ≥120 min → recovery prompt
-  of 1.0–1.2 g/kg carb + 0.3 g/kg protein).
-- `ironmanStatus` memo: 7-day intake vs calibrated demand (warn below −300 kcal/d), forward
-  Kalman weight trend (`imWeightTrend`, warn when falling faster than 0.3%/wk), and today's remaining
-  kcal/carbs/protein. Shown in `IronmanPanel` on the Dashboard.
+**Staying current.** `race_training_auto_loop` (server thread) checks every 5 min while the mode is on and
+re-fits when there's no v2 calibration, the athlete's date changed (recency weights and the window move),
+or `inputHash` changed (any device, the nightly MacrosFirst sync). The dashboard's Sync and the Setup /
+dashboard "Re-fit now" buttons re-fit immediately; turning the mode on with no calibration fits at once.
+"Today" is the browser's date (`tzOffsetMin` in the POST body, saved at `race-training-tz-offset`).
 
-**Whole-plan projection**: `GET /api/ironman/projection` follows the live `training-schedule`
+**Heart rate from Strava.** New Strava fetches store `average_heartrate` / `max_heartrate` (from the summary,
+no extra calls). Activities cached before that are backfilled by `backfill_strava_heart_rate()` at each
+fit: their date range is re-listed from `/athlete/activities` (100 a request) and merged into the disk
+cache; activities Strava returns without HR get `None` so they aren't asked about again. Because the
+browser writes the store's `strava-cache` from its in-memory copy, the fit tops the snapshot up from the
+disk cache (`merge_strava_hr`) and writes the merge back, and the browser copies HR into its in-memory
+activities by id after each re-fit (never replacing them).
+
+**In `dailyRows`:**
+- Planned sessions (and race-day estimates) use the personal kcal/h of their type + zone when that cell is
+  `ready` (`rtPlannedSessionKcal`); otherwise the standard `estimatePlannedKcal`. A `sourceActivity` still wins.
+  `plannedSessionCost(session, min, kg, matchedRates, rt)` is the one entry point for this, used by `dailyRows`,
+  the fueling table and the Schedule calendar's daily "expected" kcal (ScheduleTab / the Designer's embedded week
+  get `rtCal`; the day tooltip says how many sessions used personal rates). With the mode on, the session editor's
+  zone picker shows kcal/h per zone for the chosen sport as planned sessions are costed (`zoneBurnRates`; bold =
+  personal, `*` = standard) and the session's estimate.
+- While `rtActive` (= `status.active`): Strava kcal respects `activity-kcal-overrides`; demand =
+  `neat·BMR + k·sessionKcal` (the EPOC column shows `(k−1)·sessionKcal`, fatigue buffer 0, both inside the
+  fit); the **training-day floor** — on any day with session kcal, `carbDrivenTarget = max(…, demand)`, except
+  a light training day (≤ `profile.rtLightDayMaxKcal`, default 500, never a pre-/race-loading day;
+  `rtLightTrainingDay`) where it's `demand + min(0, trendCorrection)`. The rolloverCapped bookkeeping sees the
+  same floor. `rtGoalFloorSummary` (`rtStatus.goalFloor`) explains a masked goal in the Goal card
+  (`RtGoalFloorNote`) and on the panel's "Today:" line. **Carbs** = max(IOC/Burke tier, day-load
+  periodization `RT_CARB_LOAD_ANCHORS`); on pre-load/race-load days that's the floor under the bump.
+- Whenever the mode is on (learning or active): `rtFueling` — **fueling minimums by effort shape**.
+  `rtDayEfforts` groups a planned day's sessions into efforts (a brick chain via `followsId` is one effort);
+  `rtEffortShape` → recovery / steady / long / intensity / raceSpecific / strength from total duration,
+  duration-weighted zone and sport. Each shape (`RT_EFFORT_SHAPES`) has a pre-session carb range (g/kg,
+  1–4 h before), in-session carbs (`rtInSessionFuel`: 30 → 60 → 75 g/h by duration, up to the gut ceiling
+  `profile.rtGutCarbGPerH` (default 90) for long/race-specific ≥3 h; runs ≤ 75 g/h; none for swims/strength
+  or < 60 min) with fluid/sodium, and post-session carb + protein (g/kg). A plan session's `fuel` wins field
+  by field. Each effort also shows its kcal (personal or standard, `*`) and estimated carb burn (kcal/h ×
+  `RT_CARB_SHARE_BY_ZONE`). `rtKeySessions` (`key`, Z4+, ≥120 min) drive the recovery prompt.
+- Rows: `rtMode`, `rtCarbGPerKg`, `rtFloorKcal`, `rtFloorApplied`, `rtGoalKcal`/`rtTrendKcal` (active only);
+  `rtFueling`, `rtPlannedPersonal`/`rtPlannedTotal`, `rtKeySessions` (mode on).
+- `rtStatus` memo → `RaceTrainingPanel` (Dashboard): badge PERSONALIZED / LEARNING · STANDARD MODEL; while
+  learning, `RtReadiness` (requirements checklist + progress, which cost cells are in use); while active,
+  7-day intake vs personal demand (warn below −300 kcal/d), forward Kalman weight trend (`rtWeightTrend`,
+  warn when falling faster than 0.3%/wk), remaining kcal/carbs/protein today; both: the fueling table.
+- `RtBurnRateTable` (type × zone kcal/h; not-ready cells show the learned value with `*`) appears in Setup → Goal
+  and behind a "Show your burn rates" toggle on the Dashboard panel (`RtBurnRatesToggle`, open state in
+  `localStorage` `rt-burn-rates-open`).
+- Setup → Goal → `RaceTrainingSettings`: toggle, status, readiness, NEAT/EPOC/maintenance ± SD, the
+  type × zone kcal/h table (bold = in use, `*` = learning, hover for the reason), max HR per sport and its
+  source, recent re-fits, notes, max HR override, gut ceiling, light-day threshold. Model tuning's
+  "Apply" for the expenditure audit is hidden only while the mode is *active*.
+
+**Whole-plan projection**: `GET /api/race-training/projection` follows the live `training-schedule`
 store key (what the Schedule tab and Training designer edit), not the plan files.
-`ironman_calibrate.live_plan_weeks()` expands it into Monday-start plan-shaped weeks, mirroring
+`race_training.live_plan_weeks()` expands it into Monday-start plan-shaped weeks, mirroring
 `getScheduledSessionsForDate` (singles, recurring `daysOfWeek`/date range/`skipDates`) and
-`getTaperState`'s volume scaling; race entries drop their day from the averages; "Other" sessions
-have no calibrated cost and are left out (same as `IM_DISC`). Every week from the start through the
-last week holding a live session comes from the schedule (an empty week in that span is a rest week,
-not a gap). Weeks after that fall back to the plan-shaped `configs/schedule_sources/*.json` files
-(newest by mtime wins a week), tagged `source: <file>` and dimmed in the UI; with no plan week either,
-the week is left out. This fallback exists because schedule_sync only imports ~8 weeks of a plan.
-The current week averages only today onward (the importer drops a plan's past singles). The endpoint
-returns per-week mean demand/target/carbs/fat and the peak day, plus `liveThrough` and
-`fallbackSources`. It is read-only and fits on the fly if no calibration is saved yet. Rendered by
-`IronmanProjection`.
+`getTaperState`'s volume scaling; race entries drop their day from the averages; "Other" sessions are
+costed like any other type. Every week from the start through the last week holding a live session comes
+from the schedule (an empty week in that span is a rest week, not a gap). Weeks after that fall back to the
+plan-shaped `configs/schedule_sources/*.json` files (newest by mtime wins a week), tagged `source: <file>` and
+dimmed in the UI; with no plan week either, the week is left out. This fallback exists because
+schedule_sync only imports ~8 weeks of a plan. The current week averages only today onward. `project_plan`
+uses personal NEAT/EPOC, the training-day floor and day-load carbs only when `status.active` (else profile
+NEAT, ~8% EPOC, IOC carbs), and a personal session cost only where that cell is ready (else the MET table);
+each week reports `model` and `personalizedSessionShare`. The endpoint returns per-week mean
+demand/target/carbs/fat and the peak day, plus `active`, `liveThrough` and `fallbackSources`. It is
+read-only and fits on the fly if no calibration is saved yet. Rendered by `RaceTrainingProjection`.
 
 **Plan import additions** (`schedule_sync.py`): a session's own `zone` (int 1–5) wins over
 `classify_zone`. An optional `fuel` ({carbGPerH, fluidMlPerH, sodiumMgPerH}) and `key: true` are carried
